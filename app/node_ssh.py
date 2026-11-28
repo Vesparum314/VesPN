@@ -205,28 +205,36 @@ class SSHNode:
         return t
 
     def connect(self, timeout: int = 30) -> "SSHNode":
+        # EVERYTHING that opens a descriptor lives in the try: the ProxyJump session
+        # to the gate, the direct-tcpip channel, and the client connect. If any of
+        # them fails (e.g. the gate can't reach the exit, so open_channel raises, or
+        # the host is at its fd limit, so loading known_hosts raises) we must still
+        # close the gate session we already opened — otherwise a failed hop leaks the
+        # jump connection, and the monitor/bot fanning out over many gates exhausts
+        # the fd limit (nofile) until the panel can't even serve HTTP.
         sock = None
-        if self.jump is not None:
-            # ProxyJump: open an SSH session to the gate and tunnel a direct-tcpip
-            # channel to the target through it. Needed because RU DPI drops the
-            # direct Hub→exit handshake for flagged ranges, while the gate reaches
-            # the exit fine. The gate only forwards bytes — it never authenticates
-            # us to the exit (the exit's own password still applies end to end).
-            self._jump_node = SSHNode(self.jump).connect(timeout=timeout)
-            sock = self._jump_node.transport.open_channel(
-                "direct-tcpip",
-                (self.creds.host, self.creds.port),
-                ("127.0.0.1", 0),
-                timeout=timeout,
-            )
-        c = paramiko.SSHClient()
-        with _KH_LOCK:
-            known = _load_known()
+        c: "paramiko.SSHClient | None" = None
         name = _kh_name(self.creds.host, self.creds.port)
-        for ktype, key in (known.lookup(name) or {}).items():
-            c.get_host_keys().add(name, ktype, key)
-        c.set_missing_host_key_policy(_TrustOnFirstUse())
         try:
+            if self.jump is not None:
+                # ProxyJump: open an SSH session to the gate and tunnel a direct-tcpip
+                # channel to the target through it. Needed because RU DPI drops the
+                # direct Hub→exit handshake for flagged ranges, while the gate reaches
+                # the exit fine. The gate only forwards bytes — it never authenticates
+                # us to the exit (the exit's own password still applies end to end).
+                self._jump_node = SSHNode(self.jump).connect(timeout=timeout)
+                sock = self._jump_node.transport.open_channel(
+                    "direct-tcpip",
+                    (self.creds.host, self.creds.port),
+                    ("127.0.0.1", 0),
+                    timeout=timeout,
+                )
+            c = paramiko.SSHClient()
+            with _KH_LOCK:
+                known = _load_known()
+            for ktype, key in (known.lookup(name) or {}).items():
+                c.get_host_keys().add(name, ktype, key)
+            c.set_missing_host_key_policy(_TrustOnFirstUse())
             c.connect(
                 self.creds.host,
                 port=self.creds.port,
@@ -242,12 +250,14 @@ class SSHNode:
                 sock=sock,
             )
         except paramiko.BadHostKeyException:
-            c.close()
-            self.close()
+            if c is not None:
+                c.close()
+            self.close()  # also closes the jump connection + its channel
             raise HostKeyChanged(_changed_msg(name)) from None
         except Exception:
-            c.close()
-            self.close()
+            if c is not None:
+                c.close()
+            self.close()  # also closes the jump connection + its channel (fd-leak fix)
             raise
         self.client = c
         return self
