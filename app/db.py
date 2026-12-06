@@ -204,6 +204,18 @@ def _add_columns() -> None:
             conn.exec_driver_sql("ALTER TABLE exit_pools ADD COLUMN reality_target VARCHAR(255) NOT NULL DEFAULT ''")
         if "reality_names_json" not in pcols:
             conn.exec_driver_sql("ALTER TABLE exit_pools ADD COLUMN reality_names_json TEXT NOT NULL DEFAULT '[]'")
+        # Chain routes (gate → exit1 → exit2); `route_transits` comes from create_all.
+        rcols = cols("routes")
+        if "chain" not in rcols:
+            conn.exec_driver_sql("ALTER TABLE routes ADD COLUMN chain BOOLEAN NOT NULL DEFAULT 0")
+        if "chain_pinned" not in rcols:
+            conn.exec_driver_sql("ALTER TABLE routes ADD COLUMN chain_pinned BOOLEAN NOT NULL DEFAULT 0")
+        if "pin_gate_id" not in rcols:
+            conn.exec_driver_sql("ALTER TABLE routes ADD COLUMN pin_gate_id INTEGER")
+        if "pin_transit_id" not in rcols:
+            conn.exec_driver_sql("ALTER TABLE routes ADD COLUMN pin_transit_id INTEGER")
+        if "chain_port" not in cols("route_protocols"):
+            conn.exec_driver_sql("ALTER TABLE route_protocols ADD COLUMN chain_port INTEGER")
 
 
 def _migrate_route_gates() -> None:

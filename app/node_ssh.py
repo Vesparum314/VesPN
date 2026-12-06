@@ -191,11 +191,23 @@ class _LocalForward:
 class SSHNode:
     """A live SSH connection to one node. Reusable for the duration of an operation."""
 
-    def __init__(self, creds: NodeCredentials, jump: NodeCredentials | None = None):
+    def __init__(self, creds: NodeCredentials,
+                 jump: "NodeCredentials | list[NodeCredentials] | None" = None):
         self.creds = creds
-        self.jump = jump  # optional SSH jump host (gate) to tunnel through
+        # Optional SSH jump host(s) to tunnel through, outermost first: a gate, or for
+        # a chain's exit2 the gate and then an exit1 (Hub → gate → exit1 → exit2).
+        if isinstance(jump, (list, tuple)):
+            self.jumps: list[NodeCredentials] = [j for j in jump if j is not None]
+        else:
+            self.jumps = [jump] if jump is not None else []
         self.client: paramiko.SSHClient | None = None
         self._jump_node: "SSHNode | None" = None
+        self.via: str = ""  # set by the caller: which path was used (for messages)
+
+    @property
+    def jump(self) -> "NodeCredentials | None":
+        """The last hop before the target (None = direct)."""
+        return self.jumps[-1] if self.jumps else None
 
     @property
     def transport(self) -> paramiko.Transport:
@@ -216,13 +228,25 @@ class SSHNode:
         c: "paramiko.SSHClient | None" = None
         name = _kh_name(self.creds.host, self.creds.port)
         try:
-            if self.jump is not None:
+            if self.jumps:
                 # ProxyJump: open an SSH session to the gate and tunnel a direct-tcpip
                 # channel to the target through it. Needed because RU DPI drops the
                 # direct Hub→exit handshake for flagged ranges, while the gate reaches
                 # the exit fine. The gate only forwards bytes — it never authenticates
                 # us to the exit (the exit's own password still applies end to end).
-                self._jump_node = SSHNode(self.jump).connect(timeout=timeout)
+                # Several hops nest: the last hop is itself reached through the ones
+                # before it.
+                try:
+                    self._jump_node = SSHNode(self.jumps[-1], jump=self.jumps[:-1]).connect(timeout=timeout)
+                except Exception as e:
+                    # Name the hop that failed (the innermost one sets it first), so a
+                    # caller trying several paths can skip the others through a dead gate.
+                    if not getattr(e, "vespn_hop", None):
+                        try:
+                            e.vespn_hop = self.jumps[-1].host  # type: ignore[attr-defined]
+                        except Exception:
+                            pass
+                    raise
                 sock = self._jump_node.transport.open_channel(
                     "direct-tcpip",
                     (self.creds.host, self.creds.port),

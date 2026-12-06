@@ -6,6 +6,9 @@
   (б) Client path — gate → its pool's exits on the TRAFFIC ports (VLESS/AWG),
       probed from the gate, plus the relay daemon's live state (which exits it sees
       healthy, which is active, and how much the active one flapped in the last hour).
+      A chain route: gate → its exit1 servers on the chain ports — the exit1 forwards
+      those to exit2, so a successful probe covers the whole chain — plus the state
+      of the transit on each exit1. exit2 is managed (and probed) through an exit1.
 
 Client connectivity goes client → gate → exit, so (а) is for ops only and never
 reflects what clients experience. Results are a JSON snapshot in
@@ -37,7 +40,7 @@ from .models import (
     Route,
     Setting,
 )
-from .nodes import connect
+from .nodes import _mgmt_paths, connect
 
 MONITOR_KEY = "monitor_state"
 FLAP_ALERT = 4  # active-exit changes/hour at or above which we call it flapping
@@ -165,14 +168,12 @@ def run_checks(db: Session) -> dict:
         p = pools.get(node.pool_id)
         return p.name if p else None
 
-    # The gates in front of a pooled exit, in the order management tries them (the
-    # panel falls back to the next gate when one can't reach the exit).
-    gates_for_exit: dict[int, list[Node]] = {}
-    for r in routes:
-        if r.pool:
-            for m in r.pool.members:
-                lst = gates_for_exit.setdefault(m.id, [])
-                lst.extend(g for g in r.gates if g not in lst)
+    # The hops in front of an exit, in the order management tries them (the panel
+    # falls back to the next gate when one can't reach the exit): one gate, or for
+    # a chain's exit2 a gate and an exit1.
+    paths_for_exit: dict[int, list[list[Node]]] = {
+        n.id: _mgmt_paths(n) for n in all_nodes if n.role == ROLE_EXIT
+    }
 
     mgmt_state: dict[int, bool] = {}    # node_id -> Hub→node management reachable
     client_state: dict[int, bool] = {}  # exit node_id -> gate→exit (VLESS) reachable
@@ -188,6 +189,16 @@ def run_checks(db: Session) -> dict:
                     gsess[gate.id] = None
             return gsess[gate.id]
 
+        xsess: dict[int, object | None] = {}  # exit1.id -> session (through a gate) or None
+
+        def exit_g(node: Node):
+            if node.id not in xsess:
+                try:
+                    xsess[node.id] = stack.enter_context(connect(node))
+                except Exception:
+                    xsess[node.id] = None
+            return xsess[node.id]
+
         # --- view (а): management reachability -----------------------------
         for n in all_nodes:
             if n.role == ROLE_GATE:
@@ -198,8 +209,30 @@ def run_checks(db: Session) -> dict:
                     "mgmt_ok": g_ok, "via": "Хаб→гейт напрямую",
                 })
             else:
-                gates = gates_for_exit.get(n.id) or []
-                if not gates:
+                paths = paths_for_exit.get(n.id) or []
+                gates = [p[0] for p in paths if len(p) == 1]
+                if paths and len(paths[0]) > 1:
+                    # A chain's exit2: from an exit1 (reached through a gate).
+                    transits: list[Node] = []
+                    for p in paths:
+                        if p[1] not in transits:
+                            transits.append(p[1])
+                    mgmt, via = False, ""
+                    for t in transits:
+                        x = exit_g(t)
+                        if x is not None and _probe_tcp(x, n.ssh_host, n.ssh_port or 22):
+                            mgmt = True
+                            via = f"через {getattr(x, 'via', '') or 'гейт'} → {t.name}"
+                            break
+                    if not mgmt:
+                        via = f"ни через один exit1 ({', '.join(t.name for t in transits)})"
+                    mgmt_state[n.id] = mgmt
+                    snap["nodes"].append({
+                        "name": n.name, "role": "exit",
+                        "pool": _pool_name(n), "sync": n.sync_state,
+                        "gate": paths[0][0].name, "mgmt_ok": mgmt, "via": via,
+                    })
+                elif not gates:
                     snap["nodes"].append({
                         "name": n.name, "role": "exit",
                         "pool": _pool_name(n), "sync": n.sync_state,
@@ -233,6 +266,9 @@ def run_checks(db: Session) -> dict:
             pool = r.pool
             if not pool or not r.gates or not r.enabled:
                 continue  # a route switched off on purpose is no alarm
+            if r.chain:
+                _check_chain(r, gate_g, exit_g, snap, client_state)
+                continue
             working = unknown = 0
             for gate in r.gates:
                 g = gate_g(gate)
@@ -302,6 +338,91 @@ def run_checks(db: Session) -> dict:
         s.value = json.dumps(snap)
     db.commit()
     return snap
+
+
+def _transit_view(x) -> str | None:
+    """State of the transit unit on an exit1 (None = not read)."""
+    if x is None:
+        return None
+    try:
+        _rc, st, _ = x.run("systemctl is-active vespn-transit 2>&1", timeout=15)
+        return (st or "").strip()
+    except Exception:
+        return None
+
+
+def _check_chain(r: Route, gate_g, exit_g, snap: dict, client_state: dict[int, bool]) -> None:
+    """Client path of a chain route (see the module doc), one entry per gate."""
+    if r.chain_problem:
+        snap["problems"].append(f"цепочка «{r.name}»: {r.chain_problem}")
+        return
+    ex2 = r.exit2
+    transits = r.active_transits
+    group = f"{r.name}/exit1"
+    tcp_ports = [(rp.label, int(rp.chain_port)) for rp in r.protos_sorted
+                 if rp.enabled and rp.chain_port and rp.protocol != "awg"]
+    awg = r.proto("awg")
+    awg_port = int(awg.chain_port) if awg is not None and awg.enabled and awg.chain_port else None
+    tstate = {t.id: _transit_view(exit_g(t)) for t in transits}
+    for t in transits:
+        st = tstate[t.id]
+        if st is not None and st != "active":
+            snap["problems"].append(f"цепочка «{r.name}», exit1 {t.name}: транзит не работает ({st})")
+    working = unknown = 0
+    for gate in r.gates:
+        g = gate_g(gate)
+        view = _daemon_view(g, group)
+        names = {t.public_host: t.name for t in transits}
+        exits = []
+        for t in transits:
+            ports = tcp_ports or [("SSH", t.ssh_port or 22)]
+            if g is not None:
+                tcp = {f"{lbl} :{port}": _probe_tcp(g, t.public_host, port) for lbl, port in ports}
+                ok: bool | None = all(tcp.values())
+                udp = _probe_udp(g, t.public_host, awg_port) if awg_port else "NA"
+                if ok and tcp_ports:  # went through exit1 to exit2
+                    client_state[t.id] = True
+                    if ex2 is not None:
+                        client_state[ex2.id] = True
+                else:
+                    client_state.setdefault(t.id, False)
+                    if ex2 is not None:
+                        client_state.setdefault(ex2.id, False)
+            else:
+                tcp, ok, udp = {}, None, None
+            exits.append({
+                "name": t.name, "tcp": tcp, "vless_port": ports[0][1], "vless_ok": ok,
+                "awg_port": awg_port, "awg": udp, "transit": tstate.get(t.id),
+            })
+        down = [e["name"] + "".join(f" ({k} ✗)" for k, ok in e["tcp"].items() if not ok)
+                for e in exits if e["vless_ok"] is False]
+        gate_up = (g is not None) and view.get("daemon") == "active"
+        if gate_up and view.get("active"):
+            working += 1
+        elif g is not None and view.get("unknown"):
+            unknown += 1
+        snap["routes"].append({
+            "route": r.name, "gate": gate.name, "chain": True,
+            "exit2": ex2.name if ex2 else None,
+            "gate_up": gate_up, "daemon": view.get("daemon"),
+            "active": [names.get(ip, ip) for ip in view.get("active", [])],
+            "healthy": [names.get(ip, ip) for ip in view.get("healthy", [])],
+            "down": down, "exits": exits,
+            "flaps_1h": view.get("flaps_1h"), "unknown": view.get("unknown"),
+        })
+        where = f"цепочка «{r.name}», гейт {gate.name}"
+        if g is None:
+            snap["problems"].append(f"{where}: гейт недоступен с Hub")
+        elif view.get("unknown"):
+            pass
+        elif view.get("daemon") != "active":
+            snap["problems"].append(f"{where}: релей-демон не работает ({view.get('daemon')})")
+        elif not view.get("active"):
+            snap["problems"].append(f"{where}: НЕТ живого пути через exit1 к exit2 — цепочка лежит!")
+        elif (view.get("flaps_1h") or 0) >= FLAP_ALERT:
+            snap["problems"].append(f"{where}: флаппинг exit1 ({view['flaps_1h']} переключений/час)")
+    if working == 0 and unknown == 0:
+        snap["problems"].append(f"цепочка «{r.name}»: НИ ОДНОГО рабочего гейта — маршрут лежит")
 
 
 def _record_transitions(db: Session, states: dict[int, bool], kind: str) -> None:

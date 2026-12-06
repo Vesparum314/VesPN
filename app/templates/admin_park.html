@@ -1,7 +1,7 @@
 {% extends "base.html" %}
 {% block title %}Парк — {{ brand }}{% endblock %}
 {% block content %}
-{% macro jobbadge(n) %}{% set jl = {'provision':'раскатка','relay':'релей'} %}{% if n.job_running %}<span class="badge b-warn b-dot" title="идёт {{ jl.get(n.job_kind, n.job_kind or 'операция') }}…">⏳ {{ jl.get(n.job_kind, n.job_kind or 'операция') }}…</span>{% elif n.job_state == 'error' %}<span class="badge b-bad b-dot" title="{{ n.job_message }}">✗ {{ jl.get(n.job_kind, 'операция') }}</span>{% elif n.job_state == 'done' %}<span class="badge b-ok b-dot" title="{{ n.job_message }}">✓ {{ jl.get(n.job_kind, 'готово') }}</span>{% endif %}{% endmacro %}
+{% macro jobbadge(n) %}{% set jl = {'provision':'раскатка','relay':'релей','transit':'транзит'} %}{% if n.job_running %}<span class="badge b-warn b-dot" title="идёт {{ jl.get(n.job_kind, n.job_kind or 'операция') }}…">⏳ {{ jl.get(n.job_kind, n.job_kind or 'операция') }}…</span>{% elif n.job_state == 'error' %}<span class="badge b-bad b-dot" title="{{ n.job_message }}">✗ {{ jl.get(n.job_kind, 'операция') }}</span>{% elif n.job_state == 'done' %}<span class="badge b-ok b-dot" title="{{ n.job_message }}">✓ {{ jl.get(n.job_kind, 'готово') }}</span>{% endif %}{% endmacro %}
 {% macro keybadge(n) %}{% if not n.key_installed %}<span class="badge b-warn" title="пока по паролю — ключ парка встанет при раскатке">🔒 пароль</span>{% endif %}{% endmacro %}
 {% macro gdot(g) %}{% set st = gst.get(g.id, {}) %}{{ 'ok' if st.get('live', True) and st.get('probed') else ('warn' if not st.get('probed') else 'bad') }}{% endmacro %}
 {% macro gchip(g) %}<span class="srv" title="{{ gate_tip(g, gst.get(g.id)) }}"><span class="sdot {{ gdot(g) }}"></span>{{ g.name }}</span>{% endmacro %}
@@ -136,6 +136,10 @@
   .hopb .lbl{font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:.04em;color:var(--muted)}
   .hopb .list{display:flex;flex-direction:column;gap:3px}
   .arrowc{align-self:center;color:var(--muted);font-size:18px}
+  .pathbox.chain{grid-template-columns:minmax(0,1fr)}
+  .pathbox.chain .arrowc{justify-self:center;line-height:1}
+  .trow{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+  .badge.b-chain{background:var(--panel-3);color:var(--fg-soft);font-size:10.5px;text-transform:uppercase;letter-spacing:.04em}
   .proto{border:1px solid var(--border);border-radius:10px;margin-bottom:8px}
   .proto.absent{border-style:dashed}
   .proto-h{display:flex;align-items:center;gap:8px;padding:7px 10px;flex-wrap:wrap}
@@ -189,7 +193,7 @@
 </div>
 
 {% if test_result %}
-  <div class="flash flash-info">Проверка «{{ test_result.node }}»{% if test_result.direct %} <span class="badge b-warn b-dot">напрямую, в обход гейта</span>{% endif %}:
+  <div class="flash flash-info">Проверка «{{ test_result.node }}»{% if test_result.direct %} <span class="badge b-warn b-dot">напрямую, в обход гейта</span>{% elif test_result.via %} <span class="muted">через {{ test_result.via }}</span>{% endif %}:
     SSH {{ '✓' if test_result.ssh else '✗' }} · AmneziaWG {{ '✓' if test_result.awg else '✗' }} · 3x-ui {{ '✓' if test_result.xui else '✗' }}
     {% if test_result.detail %}<span class="muted">— {{ test_result.detail }}</span>{% endif %}</div>
 {% endif %}
@@ -238,12 +242,13 @@
     {% endif %}
     {% for r in routes %}
     {% set h = health[r.id] %}{% set rd = ready[r.id] %}{% set okn = rd|selectattr('ok')|list|length %}
-    {% set busy = ((r.pool.members if r.pool else [])|selectattr('job_running')|list + r.gates|selectattr('job_running')|list)|first %}
+    {% set busy = ((r.pool.members if r.pool else [])|selectattr('job_running')|list + r.gates|selectattr('job_running')|list + (r.transits if r.chain else [])|selectattr('job_running')|list)|first %}
     <button type="button" class="rrow" data-route="{{ r.id }}" aria-expanded="false" title="{{ h.probs|join('; ') }}"{% if busy %} data-job-running="{{ busy.id }}"{% endif %}>
-      <span class="rname"><span class="sdot {{ h.state }}"></span>{{ r.name }}</span>
+      <span class="rname"><span class="sdot {{ h.state }}"></span>{{ r.name }}{% if r.chain %} <span class="badge b-chain" title="гейт → exit1 → exit2{{ ', закреплена' if r.chain_pinned }}">цепочка{{ ' 📌' if r.chain_pinned }}</span>{% endif %}</span>
       <span class="cellwrap">{% for rp in r.protos_sorted %}{{ ppill(rp) }}{% else %}<span class="muted">—</span>{% endfor %}</span>
       <span class="cellwrap">{% if r.is_direct %}<span class="hopname">напрямую</span>{% else %}<span class="hopname">{{ r.gate_pool.name }}</span>{% for g in r.gates %}{{ gchip(g) }}{% else %}<span class="muted">нет гейтов</span>{% endfor %}{% endif %}</span>
-      <span class="cellwrap"><span class="hopname">{{ r.pool.name if r.pool else '—' }}</span>{% for n in (r.pool.members|sort(attribute='priority') if r.pool else []) %}{{ schip(n) }}{% else %}<span class="muted">нет серверов</span>{% endfor %}</span>
+      {% if r.chain %}<span class="cellwrap"><span class="hopname">exit1</span>{% for t in r.active_transits %}{{ schip(t) }}{% else %}<span class="muted">—</span>{% endfor %}<span class="hopname">→ exit2</span>{% for n in (r.pool.members if r.pool else []) %}{{ schip(n) }}{% else %}<span class="muted">—</span>{% endfor %}</span>
+      {% else %}<span class="cellwrap"><span class="hopname">{{ r.pool.name if r.pool else '—' }}</span>{% for n in (r.pool.members|sort(attribute='priority') if r.pool else []) %}{{ schip(n) }}{% else %}<span class="muted">нет серверов</span>{% endfor %}</span>{% endif %}
       <span class="mono-s">{{ dev_total[r.id] }}</span>
       <span class="ready {{ 'part' if okn < rd|length }}">{% if busy %}<span class="badge b-warn b-dot">⏳ применяется</span>{% else %}<span class="bar"><i style="width:{{ (100 * okn / rd|length)|round|int }}%"></i></span>{{ okn }}/{{ rd|length }}{% endif %}</span>
     </button>
@@ -269,9 +274,9 @@
         <button type="button" class="bnode route" data-route="{{ r.id }}" id="br-{{ r.id }}"
                 data-gp="{{ 'bg-' ~ r.gate_pool_id if r.gate_pool_id else '' }}" data-ep="{{ 'be-' ~ r.pool_id if r.pool_id else '' }}"
                 data-in="{{ 'ok' if h.live else 'bad' }}" data-out="{{ 'off' if not r.active_protocols else ('ok' if h.deployed else 'bad') }}">
-          <h3><span class="sdot {{ h.state }}"></span>{{ r.name }}</h3>
+          <h3><span class="sdot {{ h.state }}"></span>{{ r.name }}{% if r.chain %} <span class="badge b-chain">цепочка</span>{% endif %}</h3>
           <div class="pp">{% for rp in r.protos_sorted %}{{ ppill(rp) }}{% endfor %}</div>
-          <div class="via">{{ 'напрямую' if r.is_direct else 'гейты «' ~ r.gate_pool.name ~ '»' }} → выходы «{{ r.pool.name if r.pool else '—' }}»</div>
+          <div class="via">{% if r.chain %}{{ r.hops }}{% else %}{{ 'напрямую' if r.is_direct else 'гейты «' ~ r.gate_pool.name ~ '»' }} → выходы «{{ r.pool.name if r.pool else '—' }}»{% endif %}</div>
           {% if h.probs %}<div class="warnl">{{ h.probs[0] }}{% if h.probs|length > 1 %} · ещё {{ h.probs|length - 1 }}{% endif %}</div>{% endif %}
         </button>
         {% endfor %}
@@ -320,6 +325,29 @@
           <form method="post" action="/admin/nodes/{{ n.id }}/test"><button>Проверить SSH</button></form>
           {{ forgetkey(n) }}<hr>
           <form method="post" action="/admin/nodes/{{ n.id }}/delete" onsubmit="return confirm('Удалить {{ n.name }}?')"><button class="danger">Удалить сервер</button></form>
+        {% endcall %}
+      </div>
+    </div>
+    {% endfor %}
+  </div>
+  {% endif %}
+
+  {% set chain_only = exits_all|selectattr('pool_id', 'none')|selectattr('id', 'in', transit_ids)|list %}
+  {% if chain_only %}
+  <div class="tray">
+    <div class="colh">exit1 цепочек — вне пулов</div>
+    {% for n in chain_only %}
+    <div class="srow"{% if n.job_running %} data-job-running="{{ n.id }}"{% endif %}>
+      <span class="badge b-exit">exit1</span>
+      <span class="srv" title="{{ n.ssh_username }}@{{ n.ssh_host }}:{{ n.ssh_port }}">{{ n.name }}</span>
+      <span class="meta mono-s">{{ n.public_host }}</span>
+      <span class="meta">цепочки: {{ chains_of.get(n.id, [])|join(', ') }}</span> {{ keybadge(n) }} {{ jobbadge(n) }}
+      <div class="ctl">
+        <form method="post" action="/admin/nodes/{{ n.id }}/provision"><button class="btn btn-ghost btn-xs"{% if n.job_running %} disabled{% endif %}>Поднять транзит</button></form>
+        {% call more() %}
+          <form method="post" action="/admin/nodes/{{ n.id }}/test"><button>Проверить через гейт</button></form>
+          {{ forgetkey(n) }}<hr>
+          <form method="post" action="/admin/nodes/{{ n.id }}/delete" onsubmit="return confirm('Удалить сервер {{ n.name }}? Он выйдет из цепочек: {{ chains_of.get(n.id, [])|join(', ') }}.')"><button class="danger">Удалить сервер</button></form>
         {% endcall %}
       </div>
     </div>
@@ -384,6 +412,7 @@
         {% for n in p.members|sort(attribute='priority') %}
         <div class="srow"{% if n.job_running %} data-job-running="{{ n.id }}"{% endif %}>
           {{ schip(n) }}<span class="meta mono-s">{{ n.public_host }}</span>
+          {% if chains_of.get(n.id) %}<span class="badge b-exit" title="exit1 цепочек: {{ chains_of[n.id]|join(', ') }} — пересылает их на exit2 на своих портах, свои маршруты обслуживает как прежде">exit1</span>{% endif %}
           <span class="meta">{% if n.sync_state == 'synced' %}развёрнут{% elif n.sync_state == 'unreachable' %}недоступен{% elif n.sync_state == 'drifted' %}рассинхрон{% else %}не развёрнут{% endif %}{% if n.has_xui or n.key_installed %} · AWG :{{ n.awg_port }} · 3x-ui {{ '✓' if n.has_xui else '—' }}{% endif %}</span>
           {{ keybadge(n) }} {{ jobbadge(n) }}
           <div class="ctl">
@@ -433,18 +462,71 @@
 {# ------------------------------------------- route cards (drawer bodies) #}
 {% for r in routes %}
 {% set h = health[r.id] %}{% set p = r.pool %}
-{% set rbusy = ((p.members if p else [])|selectattr('job_running')|list + r.gates|selectattr('job_running')|list) %}
+{% set rbusy = ((p.members if p else [])|selectattr('job_running')|list + r.gates|selectattr('job_running')|list + (r.transits if r.chain else [])|selectattr('job_running')|list) %}
 <template id="rt-{{ r.id }}">
   <div class="dr-h">
     <h2>{{ r.name }}</h2><span class="badge {{ state_badge[h.state] }}">{{ state_word[h.state] }}</span>
     <span class="grow"></span>
-    <form method="post" action="/admin/routes/{{ r.id }}/apply" onsubmit="return confirm('Применить «{{ r.name }}»: поставить протоколы маршрута на его выходы (новые серверы разворачиваются, работающие только дополняются — ничего не переустанавливается) и пересобрать релей на гейтах?')">
+    <form method="post" action="/admin/routes/{{ r.id }}/apply" onsubmit="return confirm('{% if r.chain %}Применить цепочку «{{ r.name }}»: развернуть exit2 (или дополнить), поднять транзит на exit1 (только порты цепочки — их собственные службы не трогаются) и пересобрать релей на гейтах?{% else %}Применить «{{ r.name }}»: поставить протоколы маршрута на его выходы (новые серверы разворачиваются, работающие только дополняются — ничего не переустанавливается) и пересобрать релей на гейтах?{% endif %}')">
       <button class="btn btn-primary btn-xs"{% if rbusy %} disabled{% endif %}>{{ '⏳ применяется…' if rbusy else 'Применить' }}</button></form>
     <button class="iconbtn" type="button" data-close aria-label="Закрыть" style="width:30px;height:30px">✕</button>
   </div>
   <div class="dr-b">
     {% if h.probs %}<div class="flash flash-error" style="margin:0">{{ h.probs|join(' · ') }}</div>{% endif %}
 
+    {% if r.chain %}
+    <section class="dr-sec"><h4>Путь клиента · цепочка</h4>
+      <div class="pathbox chain">
+        <div class="hopb"><span class="lbl">Вход · гейт</span>
+          <form method="post" action="/admin/routes/{{ r.id }}/entry">
+            <select name="entry" aria-label="Пул гейтов" data-orig="gatepool:{{ r.gate_pool_id }}"
+                    data-confirm="Сменить пул гейтов цепочки «{{ r.name }}»? Конфиги клиентов не меняются (имена в DNS переедут на новые гейты); закреплённый гейт не из нового пула открепится. Затем — «Применить».">
+              {% for gp in gate_pools %}<option value="gatepool:{{ gp.id }}" {{ 'selected' if gp.id == r.gate_pool_id }}>гейты «{{ gp.name }}»</option>{% endfor %}
+            </select></form>
+          <div class="list">{% for g in r.pool_gates %}<span class="trow">{{ gchip(g) }}{% if r.chain_pinned and g.id == r.pin_gate_id %}<span class="badge b-ok">закреплён</span>{% elif r.chain_pinned %}<span class="muted" style="font-size:12px">не для этой цепочки</span>{% endif %}</span>{% else %}<span class="muted">в пуле нет гейтов</span>{% endfor %}</div>
+        </div>
+        <span class="arrowc" aria-hidden="true">↓</span>
+        <div class="hopb"><span class="lbl">exit1 · транзит (меньше приоритет — раньше)</span>
+          <div class="list">
+          {% for l in r.transit_links|sort(attribute='priority') %}{% set t = l.node %}
+            <div class="trow">{{ schip(t) }}
+              <span class="muted" style="font-size:12px">{% if t.pool_id %}выход пула «{{ pool_names.get(t.pool_id, '?') }}»{% else %}только для цепочек{% endif %}</span>
+              {% if r.chain_pinned and t.id == r.pin_transit_id %}<span class="badge b-ok">закреплён</span>{% endif %}
+              {{ jobbadge(t) }}<span class="grow"></span>
+              <form method="post" action="/admin/routes/{{ r.id }}/transits/{{ t.id }}/priority" class="status-form" title="приоритет: меньше — гейты шлют цепочку сюда в первую очередь">
+                <input name="priority" type="number" value="{{ l.priority }}" class="prio" aria-label="Приоритет {{ t.name }}"><button class="btn btn-ghost btn-xs">OK</button></form>
+              <form method="post" action="/admin/routes/{{ r.id }}/transits/{{ t.id }}/delete" onsubmit="return confirm('Убрать {{ t.name }} из exit1 цепочки «{{ r.name }}»? Пересылка цепочки с него снимется; его собственные маршруты не затронуты.')">
+                <button class="btn btn-ghost btn-xs" aria-label="Убрать {{ t.name }} из exit1" title="убрать из цепочки">✕</button></form>
+            </div>
+          {% else %}<span class="muted">не выбран ни один exit1</span>{% endfor %}
+          </div>
+          {% set tids = r.transits|map(attribute='id')|list %}
+          {% set cand = exits_all|rejectattr('id', 'in', tids)|list %}
+          {% if cand %}<form method="post" action="/admin/routes/{{ r.id }}/transits" class="iform">
+            <select name="node_id" aria-label="Добавить exit1">{% for n in cand if not (p and n.pool_id == p.id) %}<option value="{{ n.id }}">{{ n.name }}{% if n.pool_id %} · выход «{{ pool_names.get(n.pool_id, '?') }}»{% else %} · без пула{% endif %}</option>{% endfor %}</select>
+            <button class="btn btn-ghost btn-xs">+ exit1</button></form>{% endif %}
+        </div>
+        <span class="arrowc" aria-hidden="true">↓</span>
+        <div class="hopb"><span class="lbl">exit2 · выход в интернет</span>
+          <div class="list">{% for n in (p.members if p else []) %}{{ schip(n) }}{% else %}<span class="muted">не выбран</span>{% endfor %}</div>
+        </div>
+      </div>
+      <form method="post" action="/admin/routes/{{ r.id }}/chain" class="iform" style="margin-top:10px">
+        <span class="sub3">Настройки цепочки</span>
+        <label>exit2
+          <select name="exit2_id">
+            {% for n in (p.members if p else []) %}<option value="{{ n.id }}" selected>{{ n.name }} (сейчас)</option>{% endfor %}
+            {% for n in exit2_free if n.id not in tids and not (p and n.pool_id == p.id) %}<option value="{{ n.id }}">{{ n.name }}{% if n.pool_id %} · пул «{{ pool_names.get(n.pool_id, '?') }}»{% endif %}</option>{% endfor %}
+          </select></label>
+        <label style="flex-direction:row;align-items:center;gap:5px;color:var(--fg)"><input type="checkbox" name="pinned" value="1" {{ 'checked' if r.chain_pinned }}> закрепить всю цепочку</label>
+        <label>гейт <select name="pin_gate_id">{% for g in r.pool_gates %}<option value="{{ g.id }}" {{ 'selected' if g.id == r.pin_gate_id }}>{{ g.name }}</option>{% endfor %}</select></label>
+        <label>exit1 <select name="pin_transit_id">{% for t in r.transits %}<option value="{{ t.id }}" {{ 'selected' if t.id == r.pin_transit_id }}>{{ t.name }}</option>{% endfor %}</select></label>
+        <button class="btn btn-xs">Сохранить</button>
+        <small class="muted" style="flex-basis:100%">Закреплена — клиенты идут только через выбранные гейт и exit1, без переключения при их отказе (гейты пула меняют релей сразу). Не закреплена — гейты пула и exit1 подменяют друг друга. exit2 — всегда один сервер; его смена вступит в силу после «Применить».</small>
+      </form>
+      {% if r.gate_pool_id and gate_pool_problems.get(r.gate_pool_id) %}<div class="warnline" style="padding:6px 0 0">Релей не собрать: {{ gate_pool_problems[r.gate_pool_id] }}</div>{% endif %}
+    </section>
+    {% else %}
     <section class="dr-sec"><h4>Путь клиента</h4>
       <div class="pathbox">
         <div class="hopb"><span class="lbl">Вход</span>
@@ -469,6 +551,7 @@
       </div>
       {% if r.gate_pool_id and gate_pool_problems.get(r.gate_pool_id) %}<div class="warnline" style="padding:6px 0 0">Релей не собрать: {{ gate_pool_problems[r.gate_pool_id] }}</div>{% endif %}
     </section>
+    {% endif %}
 
     <section class="dr-sec"><h4>Протоколы</h4>
       {% for pr in protocols %}
@@ -485,6 +568,7 @@
           <span class="grow"></span>
           {% if rp %}
             <span class="addr">{{ rp.host or '—' }}:{{ rp.port }}</span>
+            {% if r.chain and rp.chain_port %}<span class="muted mono-s" title="порт цепочки на exit1 ({{ 'UDP' if pr == 'awg' else 'TCP' }}): гейт → exit1 :{{ rp.chain_port }} → exit2">exit1 :{{ rp.chain_port }}</span>{% endif %}
             {% if rp.dns_provider %}{% if ds and ds.error %}<span class="badge b-bad" title="{{ ds.error }}">DNS ✗</span>{% elif ds and ds.ips %}<span class="badge b-ok" title="{{ ds.ips|join(', ') }} · {{ ds.at }}">DNS ✓</span>{% else %}<span class="badge b-warn">DNS …</span>{% endif %}{% endif %}
             {% if pr == 'naive' %}{% if rp.id in cert_busy %}<span class="badge b-warn b-dot">⏳ серт. выпускается</span>{% elif nc %}<span class="badge b-ok" title="до {{ nc.not_after.strftime('%d.%m.%Y') }}">серт. ✓</span>{% elif cert_err.get(rp.id) %}<span class="badge b-bad" title="{{ cert_err[rp.id] }}">серт. ✗</span>{% else %}<span class="badge b-warn">нет серт.</span>{% endif %}{% endif %}
             <span class="muted" style="font-size:12px">{{ nd }} устр.</span>
@@ -567,6 +651,10 @@
     <h2 style="margin:0 0 12px">Новый маршрут</h2>
     <div style="display:flex;flex-direction:column;gap:12px">
       <label>Имя <input name="name" required placeholder="eu-1"></label>
+      <fieldset style="border:0;padding:0;margin:0"><legend>Тип</legend>
+        <label class="check" style="display:inline-flex;margin-right:12px"><input type="radio" name="kind" value="" checked> обычный: гейты → пул выходов</label>
+        <label class="check" style="display:inline-flex"><input type="radio" name="kind" value="chain"> цепочка: гейт → exit1 → exit2</label>
+      </fieldset>
       <label>Вход
         <select name="entry" required>
           {% if gate_pools %}<optgroup label="Пул гейтов">{% for gp in gate_pools %}<option value="gatepool:{{ gp.id }}">«{{ gp.name }}» ({{ gp.gates|length }} гейт.){% if gp.routes %} · уже обслуживает: {{ gp.routes|map(attribute='name')|join(', ') }}{% endif %}</option>{% endfor %}</optgroup>{% endif %}
@@ -574,19 +662,40 @@
           <option value="direct">Напрямую, без гейтов</option>
         </select>
       </label>
-      <label>Выходы
+      <label id="rt-pool-wrap">Выходы
         <select name="pool_id">
           {% for ep in free_exit_pools %}<option value="{{ ep.id }}">пул «{{ ep.name }}» ({{ ep.members|length }} серв.)</option>{% endfor %}
           <option value="">новый пустой пул (серверы добавите после)</option>
         </select>
         <small class="muted">Только свободные пулы: пул выходов принадлежит одному маршруту.</small>
       </label>
+      <div id="rt-chain" hidden>
+        <div style="display:flex;flex-direction:column;gap:12px">
+          <label>exit2 — выход в интернет, один сервер
+            <select name="exit2_id">{% for n in exit2_free %}<option value="{{ n.id }}">{{ n.name }} · {{ n.public_host }}{% if n.pool_id %} · пул «{{ pool_names.get(n.pool_id, '?') }}»{% endif %}</option>{% else %}<option value="">нет свободных серверов — сначала «+ Сервер»</option>{% endfor %}</select>
+            <small class="muted">Свободный сервер (или один в свободном пуле): трафик расшифровывается на нём; под него создаётся пул маршрута.</small>
+          </label>
+          <fieldset style="border:0;padding:0;margin:0"><legend>exit1 — транзит (хотя бы один; порядок потом — в карточке)</legend>
+            {% for n in exits_all %}<label class="check" style="display:flex;gap:6px;align-items:baseline"><input type="checkbox" name="transit_ids" value="{{ n.id }}" data-name="{{ n.name }}"> {{ n.name }}
+              <small class="muted">{% if n.pool_id %}выход «{{ pool_names.get(n.pool_id, '?') }}» — свои маршруты обслуживает как прежде{% else %}без пула — только для цепочек{% endif %}</small></label>
+            {% else %}<span class="muted">серверов-выходов нет</span>{% endfor %}
+            <small class="muted" style="display:block">exit1 только пересылает шифротекст на exit2 — на отдельных портах цепочки, не трогая свои службы.</small>
+          </fieldset>
+          <label class="check" style="display:flex;gap:6px"><input type="checkbox" name="pinned" value="1" id="rt-pin"> закрепить всю цепочку — три конкретных сервера, без переключения при отказе</label>
+          <div id="rt-pin-f" hidden>
+            <div style="display:flex;gap:12px;flex-wrap:wrap">
+              <label>Гейт <select name="pin_gate_id" id="rt-pin-gate">{% for gp in gate_pools %}{% for g in gp.gates %}<option value="{{ g.id }}" data-entry="gatepool:{{ gp.id }}">{{ g.name }}</option>{% endfor %}{% endfor %}{% for g in free_gates %}<option value="{{ g.id }}" data-entry="gate:{{ g.id }}">{{ g.name }}</option>{% endfor %}</select></label>
+              <label>exit1 <select name="pin_transit_id" id="rt-pin-t"></select></label>
+            </div>
+          </div>
+        </div>
+      </div>
       <fieldset style="border:0;padding:0;margin:0"><legend>Протоколы</legend>
         {% for pr in protocols %}<label class="check" style="display:inline-flex;margin-right:12px"><input type="checkbox" name="protocols" value="{{ pr }}"> {{ protocol_labels[pr] }}</label>{% endfor %}
         <small class="muted" style="display:block">Остальные можно включить потом в карточке маршрута.</small>
       </fieldset>
       <label>Порт для клиентов <input name="client_port" type="number" value="443">
-        <small class="muted">Через гейт: VLESS и NaiveProxy — TCP (гейт разводит их по SNI), AmneziaWG — UDP. У прямого маршрута не используется (клиенты идут на порт сервера).</small>
+        <small class="muted">Через гейт: VLESS и NaiveProxy — TCP (гейт разводит их по SNI), AmneziaWG — UDP. У прямого маршрута не используется (клиенты идут на порт сервера). У цепочки — если гейты не могут взять этот порт рядом с другими маршрутами, протокол получит порт цепочки.</small>
       </label>
       <details><summary class="muted">Порты на серверах (для нового пула)</summary>
         <div style="display:flex;gap:12px;margin-top:8px">
@@ -679,6 +788,40 @@ function addServer(role, poolId, title){
   document.getElementById('srv-title').innerText = 'Добавить ' + (title||'сервер');
   d.showModal();
 }
+
+(function(){
+  // «Новый маршрут»: the chain fields, the pinned gate among the chosen entry's
+  // gates, the pinned exit1 among the ticked ones, exit2 never also an exit1.
+  var dlg = document.getElementById('dlg-route'); if (!dlg) return;
+  var f = dlg.querySelector('form');
+  var box = document.getElementById('rt-chain'), poolWrap = document.getElementById('rt-pool-wrap');
+  var entry = f.querySelector('select[name=entry]'), direct = entry.querySelector('option[value=direct]');
+  var pin = document.getElementById('rt-pin'), pinF = document.getElementById('rt-pin-f');
+  var pinGate = document.getElementById('rt-pin-gate'), pinT = document.getElementById('rt-pin-t');
+  var e2 = f.querySelector('select[name=exit2_id]');
+  function isChain(){ var k = f.querySelector('input[name=kind]:checked'); return !!k && k.value === 'chain'; }
+  function sync(){
+    var c = isChain();
+    box.hidden = !c; poolWrap.hidden = c;
+    if (direct) { direct.disabled = c; if (c && entry.value === 'direct') { var o = entry.querySelector('option:not([value=direct])'); if (o) entry.value = o.value; } }
+    pinF.hidden = !(c && pin.checked);
+    var first = null;
+    Array.prototype.forEach.call(pinGate.options, function(o){ var ok = o.getAttribute('data-entry') === entry.value; o.hidden = !ok; o.disabled = !ok; if (ok && !first) first = o; });
+    var sel = pinGate.options[pinGate.selectedIndex];
+    if (!sel || sel.disabled) pinGate.value = first ? first.value : '';
+    f.querySelectorAll('input[name=transit_ids]').forEach(function(cb){ var same = !!e2 && cb.value === e2.value; cb.disabled = same; if (same) cb.checked = false; });
+    var cur = pinT.value; pinT.innerHTML = '';
+    f.querySelectorAll('input[name=transit_ids]:checked').forEach(function(cb){ var o = document.createElement('option'); o.value = cb.value; o.textContent = cb.getAttribute('data-name'); pinT.appendChild(o); });
+    if (cur) pinT.value = cur;
+  }
+  f.addEventListener('change', sync);
+  f.addEventListener('submit', function(e){
+    if (!isChain()) return;
+    if (!e2 || !e2.value) { e.preventDefault(); alert('Выберите exit2'); return; }
+    if (!f.querySelector('input[name=transit_ids]:checked')) { e.preventDefault(); alert('Выберите хотя бы один exit1'); }
+  });
+  sync();
+})();
 
 (function(){
   // Per-browser memory: open tab, routes view, open route card (survives the
