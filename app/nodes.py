@@ -65,35 +65,72 @@ def _creds(node: Node) -> NodeCredentials:
     )
 
 
-def _gate_candidates_for(node: Node) -> list[Node]:
-    """Gates the panel may jump through to reach a pooled exit, in the order to try
-    them: the gates of every gate pool fronting the exit's pool (routes by id,
-    gates by priority). RU DPI drops the direct Hub→exit handshake for flagged
-    ranges, but a gate reaches the exit, so management SSH is tunnelled through a
-    gate (it only forwards ciphertext, never authenticates to the exit). Any gate
-    of those pools will do — so losing one gate never cuts the panel off.
+def _chain_routes_via(sess: Session, node: Node) -> list[Route]:
+    """Chain routes behind a gate pool that use `node` as an exit1."""
+    from .models import RouteTransit
 
-    Empty for gates, non-pooled nodes, and pools served only by direct routes."""
+    return (
+        sess.query(Route)
+        .join(RouteTransit, RouteTransit.route_id == Route.id)
+        .filter(RouteTransit.node_id == node.id, Route.chain.is_(True), Route.gate_pool_id.isnot(None))
+        .order_by(Route.id)
+        .all()
+    )
+
+
+def _chain_routes_to(sess: Session, node: Node) -> list[Route]:
+    """Chain routes behind a gate pool whose exit2 pool `node` is in."""
+    if node.pool_id is None:
+        return []
+    return (
+        sess.query(Route)
+        .filter(Route.pool_id == node.pool_id, Route.chain.is_(True), Route.gate_pool_id.isnot(None))
+        .order_by(Route.id)
+        .all()
+    )
+
+
+def _pinned_first(nodes: list[Node], pin_id: int | None) -> list[Node]:
+    return sorted(nodes, key=lambda n: 0 if n.id == pin_id else 1)
+
+
+def _gate_candidates_for(node: Node) -> list[Node]:
+    """Gates the panel may jump through to reach an exit, in the order to try them:
+    the gates of every gate pool fronting the exit's pool (routes by id, gates by
+    priority), then those of the chains the exit is an exit1 of. RU DPI drops the
+    direct Hub→exit handshake for flagged ranges, but a gate reaches the exit, so
+    management SSH is tunnelled through a gate (it only forwards ciphertext, never
+    authenticates to the exit). Any gate of those pools will do — so losing one
+    gate never cuts the panel off.
+
+    Empty for gates, exits no gated route uses, and pools served only by direct
+    routes. (A chain's exit2 is reached through a gate AND an exit1: _mgmt_paths.)"""
     try:
-        if node.role != ROLE_EXIT or node.pool_id is None:
+        if node.role != ROLE_EXIT:
             return []
         sess = object_session(node)
         if sess is None:
             return []
-        routes = (
-            sess.query(Route)
-            .filter(Route.pool_id == node.pool_id, Route.gate_pool_id.isnot(None))
-            .order_by(Route.id)
-            .all()
-        )
         seen: set[int] = set()
         gates: list[Node] = []
-        for r in routes:
-            for g in r.gates:
+
+        def add(gs: list[Node]) -> None:
+            for g in gs:
                 if g.id not in seen and g.id != node.id:
                     seen.add(g.id)
                     gates.append(g)
-        if not gates and not _pool_has_routes(sess, node.pool_id):
+
+        if node.pool_id is not None:
+            for r in (
+                sess.query(Route)
+                .filter(Route.pool_id == node.pool_id, Route.gate_pool_id.isnot(None))
+                .order_by(Route.id)
+                .all()
+            ):
+                add(r.pool_gates)
+        for r in _chain_routes_via(sess, node):
+            add(r.pool_gates)
+        if not gates and node.pool_id is not None and not _pool_has_routes(sess, node.pool_id):
             # Exit provisioned before its route exists (first-time self-service): if
             # exactly one gate node is registered, front through it. With several we
             # can't guess — a route must then say which gate pool fronts this pool.
@@ -101,6 +138,35 @@ def _gate_candidates_for(node: Node) -> list[Node]:
             if len(lone) == 1 and lone[0].id != node.id:
                 gates = lone
         return gates
+    except Exception:
+        return []
+
+
+def _mgmt_paths(node: Node) -> list[list[Node]]:
+    """The hops to reach `node` through, in the order to try them. A chain's exit2:
+    gate → exit1 (every gate of the chain's gate pool × every exit1, the pinned ones
+    first) — the gate reaches the exit1s, an exit1 reaches exit2, and no link from
+    the Hub or a gate to exit2 is ever opened. Any other exit: one gate."""
+    try:
+        sess = object_session(node)
+        if sess is None or node.role != ROLE_EXIT:
+            return []
+        chains = _chain_routes_to(sess, node)
+        if chains:
+            paths: list[list[Node]] = []
+            seen: set[tuple[int, int]] = set()
+            for r in chains:
+                pin = bool(r.chain_pinned)
+                gates = _pinned_first(r.pool_gates, r.pin_gate_id if pin else None)
+                transits = _pinned_first(r.transits, r.pin_transit_id if pin else None)
+                for g in gates:
+                    for t in transits:
+                        if node.id in (g.id, t.id) or (g.id, t.id) in seen:
+                            continue
+                        seen.add((g.id, t.id))
+                        paths.append([g, t])
+            return paths
+        return [[g] for g in _gate_candidates_for(node)]
     except Exception:
         return []
 
@@ -118,9 +184,9 @@ def _jump_creds(gate: Node) -> NodeCredentials:
 
 
 def _gate_creds_for(node: Node) -> NodeCredentials | None:
-    """Credentials of the first gate to jump through (see _gate_candidates_for)."""
-    gates = _gate_candidates_for(node)
-    return _jump_creds(gates[0]) if gates else None
+    """Credentials of the first hop to jump through (see _mgmt_paths)."""
+    paths = _mgmt_paths(node)
+    return _jump_creds(paths[0][0]) if paths else None
 
 
 def _exit_needs_gate(node: Node) -> bool:
@@ -128,12 +194,17 @@ def _exit_needs_gate(node: Node) -> bool:
     direct Hub→exit connection on its own, so no such link exists for RU DPI to
     flag. The exception is a pool that only DIRECT routes use — its clients already
     reach the servers directly, so there's nothing to hide and no gate to use.
-    (Gates and nodes with no pool have no gate fronting them.)"""
-    if node.role != ROLE_EXIT or node.pool_id is None:
+    An exit1 of a gated chain counts as fronted by that chain's gates, pooled or
+    not. (Gates and exits no route uses have no gate fronting them.)"""
+    if node.role != ROLE_EXIT:
         return False
     sess = object_session(node)
     if sess is None:
+        return node.pool_id is not None
+    if _chain_routes_via(sess, node):
         return True
+    if node.pool_id is None:
+        return False
     if not _pool_has_routes(sess, node.pool_id):
         return True  # no route yet: stay strict (it will most likely get a gate)
     return (
@@ -144,36 +215,55 @@ def _exit_needs_gate(node: Node) -> bool:
     )
 
 
-def _connect_via_gates(node: Node) -> SSHNode:
-    """Open SSH to a pooled exit through the first gate that works."""
-    gates = _gate_candidates_for(node)
-    if not gates:
+def _connect_via_paths(node: Node) -> SSHNode:
+    """Open SSH to an exit through the first path that works (_mgmt_paths). A hop
+    that fails is not retried in the later paths that start the same way."""
+    paths = _mgmt_paths(node)
+    if not paths:
         raise NodeOpError(
             f"выход «{node.name}»: панель управляет выходом только через гейт, но "
             f"гейт не определён — сначала раскатайте гейт и свяжите его с пулом"
         )
+    is_exit2 = len(paths[0]) > 1
     errors: list[str] = []
-    for gate in gates:
+    dead: set[tuple[int, ...]] = set()
+    for path in paths:
+        ids = tuple(h.id for h in path)
+        if any(ids[:k] in dead for k in range(1, len(ids) + 1)):
+            continue
+        via = " → ".join(h.name for h in path)
         try:
-            return SSHNode(_creds(node), jump=_jump_creds(gate)).connect()
+            n = SSHNode(_creds(node), jump=[_jump_creds(h) for h in path]).connect()
+            n.via = via
+            return n
         except Exception as e:
-            log.warning("via gate %s to %s failed: %s", gate.name, node.name, e)
-            errors.append(f"{gate.name}: {e}")
-    raise NodeOpError(f"выход «{node.name}» недоступен ни через один гейт ({'; '.join(errors)})")
+            host = getattr(e, "vespn_hop", None)
+            for k, h in enumerate(path):
+                if host and h.ssh_host == host:
+                    dead.add(ids[:k + 1])
+                    break
+            log.warning("via %s to %s failed: %s", via, node.name, e)
+            errors.append(f"{via}: {e}")
+    what = "ни по одному пути гейт → exit1" if is_exit2 else "ни через один гейт"
+    raise NodeOpError(f"выход «{node.name}» недоступен {what} ({'; '.join(errors)})")
+
+
+_connect_via_gates = _connect_via_paths  # the old name
 
 
 @contextmanager
 def connect(node: Node, allow_direct: bool = False):
     """SSH to a node. A pooled exit is reached ONLY through a gate (ProxyJump),
-    trying the gates of its gate pools in turn: there is no automatic direct
-    fallback, so the panel never opens a Hub→exit connection by itself — if no gate
-    path can be established we raise (instead of hanging on DPI). The sole
-    exception is `allow_direct=True`, an explicit admin override (the «connect
-    directly» button) that bypasses the gate to diagnose an exit unreachable
-    through it, at the cost of a visible Hub→exit connection. Gates, gateless
-    nodes and servers of direct-only pools are connected to directly."""
+    trying the gates of its gate pools in turn; a chain's exit2 through a gate and
+    then an exit1. There is no automatic direct fallback, so the panel never opens
+    a Hub→exit connection by itself — if no path can be established we raise
+    (instead of hanging on DPI). The sole exception is `allow_direct=True`, an
+    explicit admin override (the «connect directly» button) that bypasses the gate
+    to diagnose an exit unreachable through it, at the cost of a visible Hub→exit
+    connection. Gates, gateless nodes and servers of direct-only pools are
+    connected to directly."""
     if _exit_needs_gate(node) and not allow_direct:
-        n = _connect_via_gates(node)
+        n = _connect_via_paths(node)
     else:
         n = SSHNode(_creds(node)).connect()
     try:
@@ -191,7 +281,7 @@ def open_proxy_tunnel(node: Node, remote_port: int, remote_host: str = "127.0.0.
     from .node_ssh import _LocalForward
 
     if _exit_needs_gate(node):
-        n = _connect_via_gates(node)
+        n = _connect_via_paths(node)
     else:
         n = SSHNode(_creds(node)).connect()
     fwd = _LocalForward(n.transport, remote_host, remote_port)
@@ -203,9 +293,10 @@ def open_proxy_tunnel(node: Node, remote_port: int, remote_host: str = "127.0.0.
 def test_node(node: Node, allow_direct: bool = False) -> dict:
     """Probe SSH, the AmneziaWG container, and the 3x-ui API. Never raises.
     `allow_direct` bypasses the gate — the admin «connect directly» override."""
-    result = {"ssh": False, "awg": False, "xui": False, "direct": allow_direct, "detail": ""}
+    result = {"ssh": False, "awg": False, "xui": False, "direct": allow_direct, "detail": "", "via": ""}
     try:
         with connect(node, allow_direct=allow_direct) as n:
+            result["via"] = getattr(n, "via", "") or ""
             rc, out, _ = n.run("echo ok")
             result["ssh"] = rc == 0 and out.strip() == "ok"
             rc, dps, _ = n.run("docker ps --format '{{.Names}} {{.Image}}'")

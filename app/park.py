@@ -81,6 +81,8 @@ def route_health(r: Route, gst: dict[int, dict], crt: dict) -> dict:
     probs: list[str] = []
     if r.pool is None:
         probs.append("нет пула выходов")
+    if r.chain_problem:
+        probs.append(r.chain_problem)
     if not r.is_direct and not gates:
         probs.append("в пуле гейтов нет гейтов")
     elif not r.is_direct and not live:
@@ -100,7 +102,7 @@ def route_health(r: Route, gst: dict[int, dict], crt: dict) -> dict:
     if not r.groups:
         probs.append("доступ никому не открыт")
     hard = (r.pool is None or (not r.is_direct and not live) or (r.pool is not None and not deployed)
-            or not r.active_protocols)
+            or not r.active_protocols or bool(r.chain_problem))
     state = "off" if not r.enabled else ("bad" if hard else ("warn" if probs else "ok"))
     return {"state": state, "probs": probs, "live": len(live), "gates": len(gates),
             "deployed": len(deployed), "servers": len(servers)}
@@ -108,6 +110,8 @@ def route_health(r: Route, gst: dict[int, dict], crt: dict) -> dict:
 
 def readiness(r: Route, crt: dict, relay_problem: str) -> list[dict]:
     """The route's setup sequence, each step done or not, with what's left."""
+    if r.chain:
+        return _chain_readiness(r, crt, relay_problem)
     servers = r.pool.members if r.pool else []
     deployed = [s for s in servers if s.sync_state == "synced"]
     steps = [
@@ -122,6 +126,39 @@ def readiness(r: Route, crt: dict, relay_problem: str) -> list[dict]:
     else:
         steps.append({"t": "Гейты в пуле, релей собирается", "ok": bool(r.gates) and not relay_problem,
                       "d": relay_problem or f"{len(r.gates)} гейт. в пуле «{r.gate_pool.name}»"})
+    return steps + _proto_steps(r, crt)
+
+
+def _chain_readiness(r: Route, crt: dict, relay_problem: str) -> list[dict]:
+    """Setup steps of a chain route (gate → exit1 → exit2)."""
+    ex2 = r.exit2
+    n2 = len(r.pool.members) if r.pool else 0
+    steps = [{"t": "exit2 — один сервер", "ok": ex2 is not None,
+              "d": (f"«{ex2.name}»" + (", закреплён" if r.chain_pinned else "")) if ex2 else
+                   ("не выбран" if n2 == 0 else f"в пуле {n2} серверов — нужен ровно один")}]
+    if ex2 is not None:
+        steps.append({"t": "exit2 развёрнут", "ok": ex2.sync_state == "synced",
+                      "d": "да" if ex2.sync_state == "synced" else "«Применить» развернёт его"})
+    ts = r.transits
+    steps.append({"t": "exit1 выбраны", "ok": bool(ts),
+                  "d": ", ".join(t.name + (" (закреплён)" if r.chain_pinned and t.id == r.pin_transit_id else "")
+                                 for t in ts) or "ни одного"})
+    if r.chain_pinned:
+        pg, pt = r.pin_gate, r.pin_transit
+        ok = bool(r.gates) and bool(r.active_transits) and ex2 is not None
+        steps.append({"t": "Цепочка закреплена", "ok": ok,
+                      "d": f"{pg.name if pg else '?'} → {pt.name if pt else '?'} → {ex2.name if ex2 else '?'}"})
+    steps.append({"t": "Гейты в пуле, релей собирается", "ok": bool(r.gates) and not relay_problem,
+                  "d": relay_problem or (f"{len(r.gates)} гейт. в пуле «{r.gate_pool.name}»"
+                                         if r.gate_pool else "пул гейтов не выбран")})
+    ports = [f"{rp.label}: {rp.chain_port}" for rp in r.protos_sorted if rp.chain_port]
+    steps.append({"t": "Порты на exit1", "ok": not any(rp.chain_port is None for rp in r.protos),
+                  "d": " · ".join(ports) or "—"})
+    return steps + _proto_steps(r, crt)
+
+
+def _proto_steps(r: Route, crt: dict) -> list[dict]:
+    steps: list[dict] = []
     act = [rp for rp in r.protos_sorted if rp.enabled]
     steps.append({"t": "Включён протокол", "ok": bool(act),
                   "d": ", ".join(rp.label for rp in act) or "все выключены"})
@@ -181,6 +218,15 @@ def attention(routes: list[Route], gate_pools: list[GatePool], orphans: list[Nod
                 what = "недоступен" if s.sync_state == "unreachable" else "не развёрнут"
                 out.append({"sev": "warn", "name": s.name, "text": f"в пуле «{r.pool.name}» {what}",
                             "detail": f"Маршрут «{r.name}»" + (f" · {s.job_message[:120]}" if s.job_state == "error" and s.job_message else ""),
+                            "actions": [{"label": f"Применить «{r.name}»", "post": f"/admin/routes/{r.id}/apply"}]})
+        if r.chain_problem:
+            out.append({"sev": "bad", "name": r.name, "text": f"цепочка не собрана: {r.chain_problem}",
+                        "detail": "Гейты не пересылают этот маршрут, пока цепочка не полная",
+                        "actions": [{"label": "Открыть маршрут", "open": r.id}]})
+        for t in r.transits if r.chain else []:
+            if t.job_state == "error" and t.job_message and not t.job_running:
+                out.append({"sev": "warn", "name": t.name, "text": f"exit1 цепочки «{r.name}»: ошибка",
+                            "detail": t.job_message[:160],
                             "actions": [{"label": f"Применить «{r.name}»", "post": f"/admin/routes/{r.id}/apply"}]})
         if not r.groups:
             out.append({"sev": "warn", "name": r.name, "text": "доступ никому не открыт",

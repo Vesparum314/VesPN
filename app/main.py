@@ -22,6 +22,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from starlette.status import HTTP_303_SEE_OTHER
 
 from . import appconfig
+from . import chain as chain_ops
 from . import dns as dns_ops
 from . import fleetkey
 from . import jobs
@@ -69,6 +70,8 @@ from .models import (
     Node,
     Route,
     RouteProto,
+    RouteTransit,
+    SYNC_PENDING,
     Setting,
     TrafficStat,
     User,
@@ -798,7 +801,11 @@ def admin_provision_node(request: Request, node_id: int, db: Session = Depends(g
                 rec = info.get("reconcile", {})
                 return (f"Развёрнут как клон пула: {', '.join(info['installed']) or '—'}; "
                         f"синхронизация {'ok' if rec.get('ok') else rec.get('error', '—')}"
-                        + (f"; {info['relay']}" if info.get("relay") else ""))
+                        + (f"; {info['relay']}" if info.get("relay") else "")
+                        + (f"; {info['transit']}" if info.get("transit") else ""))
+            if chain_ops.routes_via(db, node):
+                # exit1 used only by chains: all it needs is the transit.
+                return _transit_message(pool_ops.provision_transit(db, node))
             info = node_ops.provision_node(db, node)
             return (f"Развёрнута: 3x-ui (порт {info['xui_port']}) + "
                     f"AmneziaWG (UDP {info['awg_port']})")
@@ -824,7 +831,8 @@ def admin_converge_node(request: Request, node_id: int, db: Session = Depends(ge
             rec = info.get("reconcile", {})
             return (f"Приведён к пулу: {', '.join(info['installed']) or '—'}; "
                     f"синхронизация {'ok' if rec.get('ok') else rec.get('error', '—')}"
-                    + (f"; {info['relay']}" if info.get("relay") else ""))
+                    + (f"; {info['relay']}" if info.get("relay") else "")
+                    + (f"; {info['transit']}" if info.get("transit") else ""))
 
         if jobs.start_node_job(db, node, "provision", _do):
             flash(request, f"«{node.name}»: приведение к пулу запущено в фоне.", "success")
@@ -1008,14 +1016,24 @@ def admin_set_route_entry(
     route = db.get(Route, route_id)
     if route:
         try:
-            route.gate_pool_id = _resolve_entry(db, entry)
+            gpid = _resolve_entry(db, entry)
+            if route.chain and gpid is None:
+                raise _EntryError("Цепочка входит только через гейты — «напрямую» ей нельзя")
+            route.gate_pool_id = gpid
         except _EntryError as e:
             db.rollback()
             flash(request, str(e), "error")
         else:
+            note = ""
+            if route.chain and route.chain_pinned:
+                db.flush()
+                if not route.gates:  # the pinned gate isn't in the new gate pool
+                    route.chain_pinned = False
+                    route.pin_gate_id = None
+                    note = " Закреплённый гейт не в новом пуле — закрепление цепочки снято."
             db.commit()
             where = "напрямую" if route.is_direct else f"пул гейтов «{route.gate_pool.name}»"
-            flash(request, f"Маршрут «{route.name}»: вход — {where}. Поднимите релей на гейтах.", "success")
+            flash(request, f"Маршрут «{route.name}»: вход — {where}. Поднимите релей на гейтах.{note}", "success")
     return RedirectResponse("/admin/park", status_code=HTTP_303_SEE_OTHER)
 
 
@@ -1031,7 +1049,9 @@ def admin_set_route_pool(
         return RedirectResponse("/", status_code=HTTP_303_SEE_OTHER)
     route = db.get(Route, route_id)
     pool = db.get(ExitPool, int(pool_id)) if pool_id.strip().isdigit() else None
-    if route and pool and pool.id != route.pool_id:
+    if route and route.chain:
+        flash(request, "У цепочки пул выходов — это её exit2: меняйте exit2 в карточке маршрута", "error")
+    elif route and pool and pool.id != route.pool_id:
         if pool.routes:
             flash(request, f"Пул выходов «{pool.name}» уже занят маршрутом «{pool.routes[0].name}»", "error")
         else:
@@ -1191,9 +1211,17 @@ def admin_delete_route(request: Request, route_id: int, db: Session = Depends(ge
         db.query(Device).filter(Device.route_id == route.id).update(
             {Device.route_id: None}, synchronize_session=False
         )
+        transits = list(route.transits) if route.chain else []
+        gates = list(route.pool_gates) if route.chain else []
         db.delete(route)
         db.commit()
         flash(request, "Маршрут удалён (пулы и серверы остались)", "success")
+        if transits:
+            # The chain's forward on its exit1 servers goes (their own services stay).
+            _start_transit_jobs(request, db, transits)
+        gp = db.get(GatePool, gates[0].gate_pool_id) if gates and gates[0].gate_pool_id else None
+        if gp is not None and gp.routes and not pool_ops.gate_pool_problem(db, gp.id):
+            _start_relay_jobs(request, db, gp.gates, gp.name)  # the chain leaves their relay
     return RedirectResponse("/admin/park", status_code=HTTP_303_SEE_OTHER)
 
 
@@ -1228,6 +1256,26 @@ def _start_relay_jobs(request: Request, db: Session, gates: list[Node], pool_nam
         flash(request, f"Подъём релея запущен в фоне: {', '.join(started)} — статус на «Парке».", "success")
     if busy:
         flash(request, f"Уже идёт операция: {', '.join(busy)} — дождитесь завершения.", "error")
+
+
+def _transit_message(info: dict) -> str:
+    return f"Транзит цепочек: {info.get('summary', '—')}" + (
+        f" (демон {info['daemon']})" if info.get("daemon") else "")
+
+
+def _start_transit_jobs(request: Request, db: Session, nodes: list[Node]) -> None:
+    """(Re)install or remove the chain transit on exit1 servers — in the background,
+    one job per server, like the relay on gates."""
+    def _do(db: Session, node: Node) -> str:
+        return _transit_message(pool_ops.provision_transit(db, node))
+
+    started, busy = [], []
+    for n in nodes:
+        (started if jobs.start_node_job(db, n, "transit", _do) else busy).append(n.name)
+    if started:
+        flash(request, f"Транзит цепочки обновляется в фоне: {', '.join(started)}.", "success")
+    if busy:
+        flash(request, f"Уже идёт операция: {', '.join(busy)} — после неё нажмите «Применить» ещё раз.", "error")
 
 
 # --- admin: groups (managed on the «Пользователи и группы» page) --------
@@ -1274,10 +1322,12 @@ def admin_park(request: Request, db: Session = Depends(get_db)):
     routes = db.query(Route).order_by(Route.name).all()
     all_nodes = db.query(Node).order_by(Node.id).all()
     gate_pools = db.query(GatePool).order_by(GatePool.name).all()
-    # Unassigned servers: exits outside any server pool, gates outside any gate pool.
+    # Unassigned servers: exits outside any server pool (but not an exit1 of a
+    # chain — that's its place), gates outside any gate pool.
+    transit_ids = chain_ops.transit_node_ids(db)
     orphans = [
         n for n in all_nodes
-        if (n.role == ROLE_EXIT and n.pool_id is None)
+        if (n.role == ROLE_EXIT and n.pool_id is None and n.id not in transit_ids)
         or (n.role == ROLE_GATE and n.gate_pool_id is None)
     ]
     free_gates = [n for n in all_nodes if n.role == ROLE_GATE and n.gate_pool_id is None]
@@ -1294,7 +1344,18 @@ def admin_park(request: Request, db: Session = Depends(get_db)):
     gp_problems = {gp.id: pool_ops.gate_pool_problem(db, gp.id) for gp in gate_pools if gp.routes}
     health = {r.id: park.route_health(r, gst, crt) for r in routes}
     gates_all = [n for n in all_nodes if n.role == ROLE_GATE and n.gate_pool_id is not None]
+    exits_all = [n for n in all_nodes if n.role == ROLE_EXIT]
+    pool_names = {ep.id: ep.name for ep in exit_pools}
+    # exit2 of a new chain: a server outside any pool, or alone in a pool no route uses.
+    pool_free = {ep.id: (not ep.routes and len(ep.members) <= 1) for ep in exit_pools}
+    exit2_free = [n for n in exits_all if n.pool_id is None or pool_free.get(n.pool_id)]
+    chains_of: dict[int, list[str]] = {}  # exit1 server id -> names of its chains
+    for r in routes:
+        for t in (r.transits if r.chain else []):
+            chains_of.setdefault(t.id, []).append(r.name)
     return render(request, "admin_park.html", user=admin, routes=routes, orphans=orphans,
+                  exits_all=exits_all, exit2_free=exit2_free, pool_names=pool_names,
+                  transit_ids=transit_ids, chains_of=chains_of,
                   free_gates=free_gates, gate_pools=gate_pools, groups=groups,
                   exit_pools=exit_pools,
                   free_exit_pools=[p for p in exit_pools if not p.routes],
@@ -1335,13 +1396,23 @@ def admin_park_create_route(
     protocols: list[str] = Form(default=[]), pool_id: str = Form(""),
     client_port: str = Form(str(DEFAULT_CLIENT_PORT)),
     vless_port: int = Form(17771), awg_port: int = Form(17772),
+    kind: str = Form(""), exit2_id: str = Form(""), transit_ids: list[str] = Form(default=[]),
+    pinned: bool = Form(False), pin_gate_id: str = Form(""), pin_transit_id: str = Form(""),
     db: Session = Depends(get_db),
 ):
     """Create a route = exit pool (a free one, or a fresh empty pool named after
     the route) + entry (gate pool / gate / direct) + the protocols it runs. An exit
-    pool belongs to one route; a gate pool may front several."""
+    pool belongs to one route; a gate pool may front several.
+
+    `kind=chain`: a chain route gate → exit1 → exit2 (app/chain.py) — exit2 is one
+    free server (its pool is made for the route), exit1 any exits (regular exits of
+    other routes and/or servers only for chains), optionally all three pinned."""
     if not _require_staff(request, db):
         return RedirectResponse("/", status_code=HTTP_303_SEE_OTHER)
+    if kind == "chain":
+        return _create_chain_route(
+            request, db, name.strip(), entry, [p for p in ALL_PROTOCOLS if p in set(protocols)],
+            client_port, vless_port, awg_port, exit2_id, transit_ids, pinned, pin_gate_id, pin_transit_id)
     name = name.strip()
     protos = [p for p in ALL_PROTOCOLS if p in set(protocols)]
     pool = db.get(ExitPool, int(pool_id)) if pool_id.strip().isdigit() else None
@@ -1381,6 +1452,130 @@ def admin_park_create_route(
     return RedirectResponse("/admin/park", status_code=HTTP_303_SEE_OTHER)
 
 
+def _int_ids(raw: list[str]) -> list[int]:
+    return [int(x) for x in raw if str(x).strip().isdigit()]
+
+
+def _chain_exit2_pool(db: Session, route_name: str, node: Node, vless_port: int, awg_port: int) -> ExitPool:
+    """The pool exit2 is the one server of: its own pool if no route uses it and it
+    is alone there, else a fresh pool named after the route."""
+    if node.pool_id is not None:
+        ep = db.get(ExitPool, node.pool_id)
+        if ep is not None and not ep.routes and len(ep.members) <= 1:
+            return ep
+    ep = pool_ops.create_pool(db, route_name, vless_port=vless_port, awg_port=awg_port)
+    node.pool_id = ep.id
+    node.sync_state = SYNC_PENDING
+    return ep
+
+
+def _check_exit2(db: Session, node: Node | None, route: Route | None = None) -> str:
+    """'' if `node` may become the chain's exit2, else why not."""
+    if node is None or node.role != ROLE_EXIT:
+        return "Выберите сервер-выход для exit2"
+    if route is not None and node.pool_id == route.pool_id:
+        return ""
+    if node.pool_id is not None:
+        ep = db.get(ExitPool, node.pool_id)
+        if ep is not None and (ep.routes or len(ep.members) > 1):
+            return (f"«{node.name}» — в пуле «{ep.name}» другого маршрута: exit2 — отдельный сервер "
+                    f"(свободный или один в свободном пуле)")
+    return ""
+
+
+def _check_pin(route: Route, gate_id: int | None, transit_id: int | None) -> str:
+    if gate_id is None or transit_id is None:
+        return "Для закрепления выберите гейт и exit1"
+    if gate_id not in {g.id for g in route.pool_gates}:
+        return "Закреплённый гейт должен быть в пуле гейтов маршрута"
+    if transit_id not in {t.id for t in route.transits}:
+        return "Закреплённый exit1 должен быть среди exit1 цепочки"
+    return ""
+
+
+def _chain_ports_note(route: Route) -> str:
+    return ", ".join(f"{rp.label} :{rp.chain_port}" for rp in route.protos_sorted if rp.chain_port)
+
+
+def _set_chain_client_ports(db: Session, route: Route, usual: int) -> None:
+    """Client ports of a chain's new protocols: the usual port if the gates can take
+    it next to their other routes, else the chain port (see chain.smart_client_port)."""
+    for rp in route.protos_sorted:
+        if rp.client_port is None and rp.chain_port:
+            rp.client_port = int(rp.chain_port)  # safe placeholder while deciding
+    db.flush()
+    for rp in route.protos_sorted:
+        if rp.client_port == rp.chain_port:
+            rp.client_port = chain_ops.smart_client_port(db, route, rp.protocol, usual)
+            db.flush()
+
+
+def _create_chain_route(
+    request: Request, db: Session, name: str, entry: str, protos: list[str], client_port: str,
+    vless_port: int, awg_port: int, exit2_id: str, transit_ids: list[str], pinned: bool,
+    pin_gate_id: str, pin_transit_id: str,
+):
+    go = RedirectResponse("/admin/park", status_code=HTTP_303_SEE_OTHER)
+    exit2 = db.get(Node, int(exit2_id)) if exit2_id.strip().isdigit() else None
+    tids = _int_ids(transit_ids)
+    transits = [n for n in (db.get(Node, i) for i in tids) if n is not None]
+    err = ""
+    if not name:
+        err = "Укажите имя маршрута"
+    elif db.query(Route).filter_by(name=name).first() or db.query(ExitPool).filter_by(name=name).first():
+        err = "Имя уже занято"
+    elif not protos:
+        err = "Выберите хотя бы один протокол"
+    elif _check_exit2(db, exit2):
+        err = _check_exit2(db, exit2)
+    elif not transits:
+        err = "Выберите хотя бы один exit1"
+    elif any(t.role != ROLE_EXIT for t in transits):
+        err = "exit1 — только серверы-выходы"
+    elif exit2.id in {t.id for t in transits}:
+        err = f"«{exit2.name}» не может быть одновременно exit1 и exit2"
+    if err:
+        flash(request, err, "error")
+        return go
+    try:
+        gpid = _resolve_entry(db, entry)
+        if gpid is None:
+            raise _EntryError("Цепочка входит только через гейты — выберите пул гейтов или гейт")
+    except _EntryError as e:
+        db.rollback()
+        flash(request, str(e), "error")
+        return go
+    pool = _chain_exit2_pool(db, name, exit2, vless_port, awg_port)
+    route = Route(name=name, gate_pool_id=gpid, pool_id=pool.id, chain=True)
+    db.add(route)
+    db.flush()
+    chain_ops.set_transits(db, route, [t.id for t in transits])
+    for pr in protos:
+        route.protos.append(RouteProto(protocol=pr, enabled=True))
+    db.flush()
+    db.refresh(route)
+    chain_ops.assign_chain_ports(db, route)
+    if pinned:
+        gid = int(pin_gate_id) if pin_gate_id.strip().isdigit() else None
+        tid = int(pin_transit_id) if pin_transit_id.strip().isdigit() else None
+        problem = _check_pin(route, gid, tid)
+        if problem:
+            db.rollback()
+            flash(request, problem, "error")
+            return go
+        route.chain_pinned, route.pin_gate_id, route.pin_transit_id = True, gid, tid
+        db.flush()
+    ok_port = client_port.strip().isdigit() and 0 < int(client_port) < 65536
+    _set_chain_client_ports(db, route, int(client_port) if ok_port else DEFAULT_CLIENT_PORT)
+    db.commit()
+    db.refresh(route)
+    labels = " + ".join(PROTOCOL_LABELS[p] for p in protos)
+    flash(request, f"Цепочка «{name}» ({labels}) создана: {route.hops}. Порты на exit1: "
+                   f"{_chain_ports_note(route)}. Дальше: адреса протоколов, доступ — и «Применить» "
+                   f"(развернёт exit2, поднимет транзит на exit1 и релей на гейтах).", "success")
+    return go
+
+
 def _after_proto_change(request: Request, db: Session, route: Route) -> str:
     """After a protocol was paused/resumed/removed: sync the pool's servers (drop or
     restore accounts) and rebuild the relay of the gate pool — in the background."""
@@ -1402,13 +1597,30 @@ def _after_proto_change(request: Request, db: Session, route: Route) -> str:
                 s.close()
 
         threading.Thread(target=_sync, name="proto-sync", daemon=True).start()
-    if route.gate_pool and route.gates:
+    if route.chain and route.transits and not route.chain_problem:
+        _start_transit_jobs(request, db, route.transits)
+    gates = route.pool_gates if route.chain else route.gates
+    if route.gate_pool and gates:
         problem = pool_ops.gate_pool_problem(db, route.gate_pool_id)
         if problem:
             return f"релей не пересобран: {problem}"
-        _start_relay_jobs(request, db, route.gates, route.gate_pool.name)
+        _start_relay_jobs(request, db, gates, route.gate_pool.name)
         return "серверы синхронизируются, релей пересобирается"
     return "серверы синхронизируются"
+
+
+def _add_proto(db: Session, route: Route, protocol: str) -> None:
+    """Add `protocol` to the route (flushed). A chain gets the protocol's chain port
+    and a client port the gates can take."""
+    if route.chain:
+        route.protos.append(RouteProto(protocol=protocol, enabled=True))
+        db.flush()
+        chain_ops.assign_chain_ports(db, route)
+        _set_chain_client_ports(db, route, DEFAULT_CLIENT_PORT)
+        return
+    db.add(RouteProto(route_id=route.id, protocol=protocol, enabled=True,
+                      client_port=None if route.is_direct else DEFAULT_CLIENT_PORT))
+    db.flush()
 
 
 @app.post("/admin/routes/{route_id}/protos/add")
@@ -1420,8 +1632,7 @@ def admin_route_proto_add(
         return RedirectResponse("/", status_code=HTTP_303_SEE_OTHER)
     route = db.get(Route, route_id)
     if route and protocol in ALL_PROTOCOLS and not route.has(protocol):
-        db.add(RouteProto(route_id=route.id, protocol=protocol, enabled=True,
-                          client_port=None if route.is_direct else DEFAULT_CLIENT_PORT))
+        _add_proto(db, route, protocol)
         db.commit()
         flash(request, f"«{route.name}»: добавлен {PROTOCOL_LABELS[protocol]}. Задайте адрес и нажмите "
                        f"«Применить» — протокол встанет на серверы, гейты пересоберут релей.", "success")
@@ -1445,8 +1656,7 @@ def admin_route_proto_toggle(
     label = PROTOCOL_LABELS[protocol]
     rp = route.proto(protocol)
     if rp is None:
-        db.add(RouteProto(route_id=route.id, protocol=protocol, enabled=True,
-                          client_port=None if route.is_direct else DEFAULT_CLIENT_PORT))
+        _add_proto(db, route, protocol)
         db.commit()
         db.refresh(route)
         flash(request, f"«{route.name}»: {label} включён. Задайте адрес и нажмите «Применить» — "
@@ -1549,7 +1759,9 @@ def admin_route_apply(request: Request, route_id: int, db: Session = Depends(get
         return RedirectResponse("/admin/park", status_code=HTTP_303_SEE_OTHER)
     pool = route.pool
     nrp = route.proto(PROTO_NAIVE)
-    if pool is None or not pool.members:
+    if route.chain and route.chain_problem:
+        flash(request, f"Цепочка «{route.name}» не собрана: {route.chain_problem}", "error")
+    elif pool is None or not pool.members:
         flash(request, f"В пуле выходов маршрута «{route.name}» нет серверов", "error")
     elif not route.protos:
         flash(request, f"У маршрута «{route.name}» нет протоколов", "error")
@@ -1564,7 +1776,8 @@ def admin_route_apply(request: Request, route_id: int, db: Session = Depends(get
             verb = "Приведён к маршруту" if deployed else "Развёрнут"
             return (f"{verb}: {', '.join(info['installed']) or '—'}; "
                     f"синхронизация {'ok' if rec.get('ok') else rec.get('error', '—')}"
-                    + (f"; {info['relay']}" if info.get("relay") else ""))
+                    + (f"; {info['relay']}" if info.get("relay") else "")
+                    + (f"; {info['transit']}" if info.get("transit") else ""))
 
         started, busy = [], []
         for n in pool.members:
@@ -1573,12 +1786,172 @@ def admin_route_apply(request: Request, route_id: int, db: Session = Depends(get
             flash(request, f"«{route.name}»: раскатка на {', '.join(started)} запущена в фоне.", "success")
         if busy:
             flash(request, f"Уже идёт операция: {', '.join(busy)} — дождитесь завершения.", "error")
+        if route.chain:
+            # exit1: the forward to exit2 on the chain's ports (independent of
+            # exit2's own rollout — it only needs its address).
+            _start_transit_jobs(request, db, route.transits)
         if not route.is_direct:
             problem = pool_ops.gate_pool_problem(db, route.gate_pool_id)
+            gates = route.pool_gates if route.chain else route.gates
             if problem:
                 flash(request, f"Релей пула гейтов «{route.gate_pool.name}» не собрать: {problem}", "error")
             else:
-                _start_relay_jobs(request, db, route.gates, route.gate_pool.name)
+                _start_relay_jobs(request, db, gates, route.gate_pool.name)
+    return RedirectResponse("/admin/park", status_code=HTTP_303_SEE_OTHER)
+
+
+# --- admin: chain routes (gate → exit1 → exit2) ----------------------------
+@app.post("/admin/routes/{route_id}/chain")
+def admin_route_chain(
+    request: Request, route_id: int, exit2_id: str = Form(""), pinned: bool = Form(False),
+    pin_gate_id: str = Form(""), pin_transit_id: str = Form(""), db: Session = Depends(get_db),
+):
+    """Chain settings: exit2 (another free server — the old one leaves the route's
+    pool and stays in the fleet) and pinning the whole chain to one gate and one
+    exit1. Pinning changes only where the gates send clients — «Применить» isn't
+    needed: the relay of the gate pool is rebuilt right away."""
+    if not _require_staff(request, db):
+        return RedirectResponse("/", status_code=HTTP_303_SEE_OTHER)
+    route = db.get(Route, route_id)
+    if route is None or not route.chain:
+        return RedirectResponse("/admin/park", status_code=HTTP_303_SEE_OTHER)
+    msgs: list[str] = []
+    exit2 = db.get(Node, int(exit2_id)) if exit2_id.strip().isdigit() else None
+    if exit2 is not None and exit2.pool_id != route.pool_id:
+        problem = _check_exit2(db, exit2, route)
+        if not problem and exit2.id in {t.id for t in route.transits}:
+            problem = f"«{exit2.name}» — exit1 этой цепочки"
+        if problem:
+            flash(request, problem, "error")
+            return RedirectResponse("/admin/park", status_code=HTTP_303_SEE_OTHER)
+        old = list(route.pool.members) if route.pool else []
+        for o in old:
+            o.pool_id = None  # stays in the fleet, «не в пуле»
+        old_pool = exit2.pool_id
+        exit2.pool_id = route.pool_id
+        exit2.sync_state = SYNC_PENDING
+        if old_pool is not None and old_pool != route.pool_id:
+            ep = db.get(ExitPool, old_pool)
+            if ep is not None and not ep.routes and not [m for m in ep.members if m.id != exit2.id]:
+                db.delete(ep)  # its own empty pool, nothing else in it
+        msgs.append(f"exit2 — «{exit2.name}»" + (f" (вместо {', '.join(o.name for o in old)})" if old else "")
+                    + "; нажмите «Применить» — он развернётся, exit1 переключатся на него")
+    gid = int(pin_gate_id) if pin_gate_id.strip().isdigit() else None
+    tid = int(pin_transit_id) if pin_transit_id.strip().isdigit() else None
+    pin_changed = (bool(pinned) != bool(route.chain_pinned)
+                   or (pinned and (gid != route.pin_gate_id or tid != route.pin_transit_id)))
+    if pin_changed:
+        if pinned:
+            problem = _check_pin(route, gid, tid)
+            if problem:
+                db.rollback()
+                flash(request, problem, "error")
+                return RedirectResponse("/admin/park", status_code=HTTP_303_SEE_OTHER)
+            route.chain_pinned, route.pin_gate_id, route.pin_transit_id = True, gid, tid
+        else:
+            route.chain_pinned = False
+        db.flush()
+        msgs.append(f"цепочка закреплена: {route.hops}" if route.chain_pinned else "закрепление снято")
+    if not msgs:
+        flash(request, "Ничего не изменилось", "success")
+        return RedirectResponse("/admin/park", status_code=HTTP_303_SEE_OTHER)
+    db.commit()
+    db.refresh(route)
+    flash(request, f"«{route.name}»: " + "; ".join(msgs), "success")
+    if pin_changed and route.gate_pool and route.pool_gates and not route.chain_problem:
+        problem = pool_ops.gate_pool_problem(db, route.gate_pool_id)
+        if problem:
+            flash(request, f"Релей не пересобран: {problem}", "error")
+        else:
+            _start_relay_jobs(request, db, route.pool_gates, route.gate_pool.name)
+        _sync_route_dns(db, route)
+    return RedirectResponse("/admin/park", status_code=HTTP_303_SEE_OTHER)
+
+
+def _sync_route_dns(db: Session, route: Route) -> None:
+    """Point the route's managed hostnames at its (possibly changed) entry gates now."""
+    from . import journal
+
+    try:
+        live = journal.live_gate_ids(db)
+        for rp in route.protos:
+            if rp.dns_provider_id:
+                dns_ops.sync_proto(db, rp, live, force=True)
+    except Exception:
+        log.exception("DNS sync after chain change failed")
+
+
+@app.post("/admin/routes/{route_id}/transits")
+def admin_route_transit_add(
+    request: Request, route_id: int, node_id: str = Form(""), db: Session = Depends(get_db)
+):
+    """Add an exit1 to a chain: a regular exit of another route (it keeps serving
+    it) or a server only for chains. Takes effect with «Применить»."""
+    if not _require_staff(request, db):
+        return RedirectResponse("/", status_code=HTTP_303_SEE_OTHER)
+    route = db.get(Route, route_id)
+    node = db.get(Node, int(node_id)) if node_id.strip().isdigit() else None
+    if route is None or not route.chain:
+        return RedirectResponse("/admin/park", status_code=HTTP_303_SEE_OTHER)
+    if node is None or node.role != ROLE_EXIT:
+        flash(request, "Выберите сервер-выход", "error")
+    elif node.id in {t.id for t in route.transits}:
+        flash(request, f"«{node.name}» уже exit1 этой цепочки", "error")
+    elif route.exit2 is not None and node.id == route.exit2.id or (
+            node.pool_id is not None and node.pool_id == route.pool_id):
+        flash(request, f"«{node.name}» — exit2 этой цепочки", "error")
+    else:
+        prio = max([l.priority for l in route.transit_links] or [0]) + 10
+        route.transit_links.append(RouteTransit(node_id=node.id, priority=prio))
+        db.commit()
+        flash(request, f"«{route.name}»: exit1 + «{node.name}». Нажмите «Применить» — на нём поднимется "
+                       f"транзит (порты {_chain_ports_note(route)}), гейты пересоберут релей.", "success")
+    return RedirectResponse("/admin/park", status_code=HTTP_303_SEE_OTHER)
+
+
+@app.post("/admin/routes/{route_id}/transits/{node_id}/delete")
+def admin_route_transit_delete(request: Request, route_id: int, node_id: int, db: Session = Depends(get_db)):
+    """Take an exit1 out of the chain: the gates stop sending the chain to it and its
+    forward is removed (its own services stay)."""
+    if not _require_staff(request, db):
+        return RedirectResponse("/", status_code=HTTP_303_SEE_OTHER)
+    route = db.get(Route, route_id)
+    link = db.get(RouteTransit, (route_id, node_id)) if route else None
+    if route is None or link is None:
+        return RedirectResponse("/admin/park", status_code=HTTP_303_SEE_OTHER)
+    node = link.node
+    route.transit_links.remove(link)
+    note = ""
+    if route.chain_pinned and route.pin_transit_id == node_id:
+        route.chain_pinned, route.pin_transit_id = False, None
+        note = " Закрепление цепочки снято (был закреплён этот exit1)."
+    db.commit()
+    db.refresh(route)
+    flash(request, f"«{route.name}»: «{node.name}» больше не exit1.{note}", "success")
+    _start_transit_jobs(request, db, [node])
+    if route.gate_pool and route.pool_gates and not pool_ops.gate_pool_problem(db, route.gate_pool_id):
+        _start_relay_jobs(request, db, route.pool_gates, route.gate_pool.name)
+    return RedirectResponse("/admin/park", status_code=HTTP_303_SEE_OTHER)
+
+
+@app.post("/admin/routes/{route_id}/transits/{node_id}/priority")
+def admin_route_transit_priority(
+    request: Request, route_id: int, node_id: int, priority: int = Form(100), db: Session = Depends(get_db)
+):
+    """Failover order of the chain's exit1 servers (lower = preferred by the gates)."""
+    if not _require_staff(request, db):
+        return RedirectResponse("/", status_code=HTTP_303_SEE_OTHER)
+    route = db.get(Route, route_id)
+    link = db.get(RouteTransit, (route_id, node_id)) if route else None
+    if route is None or link is None:
+        return RedirectResponse("/admin/park", status_code=HTTP_303_SEE_OTHER)
+    link.priority = max(0, int(priority))
+    db.commit()
+    db.refresh(route)
+    flash(request, f"«{route.name}»: порядок exit1 — {', '.join(t.name for t in route.transits)}", "success")
+    if route.gate_pool and route.pool_gates and not route.chain_problem \
+            and not pool_ops.gate_pool_problem(db, route.gate_pool_id):
+        _start_relay_jobs(request, db, route.pool_gates, route.gate_pool.name)
     return RedirectResponse("/admin/park", status_code=HTTP_303_SEE_OTHER)
 
 

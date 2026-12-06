@@ -28,7 +28,7 @@ from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from . import awg, fleetkey, provisioning
+from . import awg, chain, fleetkey, provisioning
 from .awg import AWGManager
 from .config import settings
 from .models import (
@@ -42,6 +42,7 @@ from .models import (
     VLESS_XHTTP,
     Device,
     ExitPool,
+    GatePool,
     IssuedConfig,
     Node,
     Route,
@@ -51,6 +52,7 @@ from .nodes import (
     NodeOpError,
     _exit_needs_gate,
     _gate_creds_for,
+    _mgmt_paths,
     connect,
 )
 from .xui import XUIClient
@@ -333,9 +335,11 @@ def provision_pool_exit(db: Session, node: Node, only_missing: bool = False) -> 
     # A pooled exit behind gates is always managed THROUGH a gate (RU DPI drops the
     # direct Hub→exit handshake). Require a resolvable gate before we start, so
     # rollout never silently depends on a direct connection that dies on DPI.
-    if _exit_needs_gate(node) and _gate_creds_for(node) is None:
+    if _exit_needs_gate(node) and not _mgmt_paths(node):
         raise NodeOpError(
             "у пула нет гейта: заведите пул гейтов и маршрут (пул→гейты) до раскатки выхода"
+            if not chain.chain_routes_to(db, node.pool_id) else
+            "у цепочки нет пути управления к exit2: нужен гейт в пуле гейтов и хотя бы один exit1"
         )
 
     from . import naive
@@ -416,21 +420,39 @@ def provision_pool_exit(db: Session, node: Node, only_missing: bool = False) -> 
     out = {"installed": installed, "reconcile": rec}
     if was_pending and rec.get("ok"):
         out["relay"] = refresh_pool_relays(db, pool)
+    if chain.routes_via(db, node):
+        # Also an exit1 of chains: (re)install its transit — its own services above
+        # are not affected by it.
+        try:
+            t = provision_transit(db, node)
+            out["transit"] = t.get("summary", "")
+        except Exception as e:
+            log.warning("transit on %s failed: %s", node.name, e)
+            out["transit"] = f"транзит цепочки не поднят: {e}"
     return out
 
 
 def refresh_pool_relays(db: Session, pool: ExitPool) -> str:
     """Re-push the relay to every gate in front of the pool (after one of its exits
     became ready, so the gates start sending clients to it). Returns a short note
-    for the job message; a gate that fails is named, the others still get it."""
+    for the job message; a gate that fails is named, the others still get it.
+
+    A chain's exit2 pool needs nothing here: its gates point at the exit1 servers
+    and their transit at exit2 whatever its state (and «Применить» refreshes them)."""
     gates: dict[int, Node] = {}
     for r in db.query(Route).filter(Route.pool_id == pool.id).all():
-        for g in r.gates:
+        if r.chain:
+            continue
+        for g in r.pool_gates:
             gates.setdefault(g.id, g)
     if not gates:
         return ""
+    return refresh_gate_relays(db, list(gates.values()))
+
+
+def refresh_gate_relays(db: Session, gates: list[Node]) -> str:
     failed = []
-    for g in gates.values():
+    for g in gates:
         try:
             provision_gate_relay(db, g)
         except Exception as e:
@@ -439,6 +461,20 @@ def refresh_pool_relays(db: Session, pool: ExitPool) -> str:
     ok = len(gates) - len(failed)
     return f"релей обновлён на гейтах: {ok} из {len(gates)}" + (
         f" (не удалось: {', '.join(failed)} — «Поднять релей»)" if failed else "")
+
+
+def refresh_transits(db: Session, nodes: list[Node], reassign: bool = True) -> str:
+    """Re-push (or remove, if no chain uses it any more) the transit on exit1 servers."""
+    failed = []
+    for n in nodes:
+        try:
+            provision_transit(db, n, reassign=reassign)
+        except Exception as e:
+            log.warning("transit refresh on %s failed: %s", n.name, e)
+            failed.append(n.name)
+    ok = len(nodes) - len(failed)
+    return f"транзит обновлён на exit1: {ok} из {len(nodes)}" + (
+        f" (не удалось: {', '.join(failed)})" if failed else "")
 
 
 # --- reconcile ----------------------------------------------------------
@@ -844,9 +880,10 @@ def deprovision_device(db: Session, device: Device) -> None:
 
 
 # --- gate relay for a gate pool ----------------------------------------
-def gate_pool_plan(db: Session, gate_pool_id: int) -> dict:
-    """The relay plan every gate of the pool runs, built from ALL routes using the
-    pool (see app/relay.py). Raises NodeOpError explaining a conflict."""
+def gate_pool_plan(db: Session, gate_pool_id: int, gate: Node | None = None) -> dict:
+    """The relay plan the gates of the pool run, built from ALL routes using the
+    pool (see app/relay.py) — for one `gate`: a chain pinned to another gate is left
+    out (so the plan may be empty). Raises NodeOpError explaining a conflict."""
     from . import relay
 
     routes = (
@@ -857,19 +894,25 @@ def gate_pool_plan(db: Session, gate_pool_id: int) -> dict:
     )
     if not routes:
         raise NodeOpError("пул гейтов не используется ни одним маршрутом")
+    pinned_elsewhere = gate is not None and any(
+        r.chain and r.chain_pinned and r.pin_gate_id != gate.id for r in routes)
     try:
-        return relay.build_plan(routes)
+        return relay.build_plan(routes, gate=gate, allow_empty=pinned_elsewhere)
     except relay.RelayConflict as e:
         raise NodeOpError(str(e)) from None
 
 
 def gate_pool_problem(db: Session, gate_pool_id: int) -> str:
-    """'' if the pool's routes fit one relay, else why not (for the «Парк» page)."""
-    try:
-        gate_pool_plan(db, gate_pool_id)
-        return ""
-    except NodeOpError as e:
-        return str(e)
+    """'' if the pool's routes fit one relay on each of its gates, else why not
+    (for the «Парк» page)."""
+    gp = db.get(GatePool, gate_pool_id)
+    gates = gp.gates if gp is not None else []
+    for g in gates or [None]:
+        try:
+            gate_pool_plan(db, gate_pool_id, gate=g)
+        except NodeOpError as e:
+            return f"{g.name}: {e}" if g is not None and len(gates) > 1 else str(e)
+    return ""
 
 
 def provision_gate_relay(db: Session, gate: Node) -> dict:
@@ -884,12 +927,71 @@ def provision_gate_relay(db: Session, gate: Node) -> dict:
         raise NodeOpError(f"«{gate.name}» — не gate-сервер")
     if gate.gate_pool_id is None:
         raise NodeOpError(f"гейт «{gate.name}» не входит в пул гейтов")
-    plan = gate_pool_plan(db, gate.gate_pool_id)
+    plan = gate_pool_plan(db, gate.gate_pool_id, gate=gate)
     with connect(gate) as g:
         provisioning.install_fleet_key(g, fleetkey.public_line(db))  # key-manage from here on
-        info = relay.install(g, plan)
+        info = relay.install(g, plan, allow_empty=True)
         provisioning.ensure_mtr(g)  # for the speed monitor's path traces (optional)
     if not gate.key_installed:
         gate.key_installed = True
         db.commit()
     return {"summary": relay.plan_summary(plan), "plan": plan, **info}
+
+
+# --- chain transit on an exit1 ---------------------------------------------
+def provision_transit(db: Session, node: Node, reassign: bool = True) -> dict:
+    """Install, refresh or remove the chain transit on exit1 `node` (see
+    app/relay.py): the forward of every chain it is an exit1 of to that chain's
+    exit2, on the chains' own ports. Nothing else on the server is touched, so an
+    exit1 that is a regular exit of other routes keeps serving them.
+
+    A chain port some service on the server already listens on is moved to a free
+    one (`reassign`); the gates and the other exit1 servers of that chain are then
+    refreshed too, so they follow."""
+    from . import relay
+
+    routes = chain.routes_via(db, node)
+    try:
+        plan = relay.build_transit_plan(routes, node)
+    except relay.RelayConflict as e:
+        raise NodeOpError(str(e)) from None
+    moved: list[Route] = []
+    with connect(node) as n:
+        if not plan["dnat"]:
+            removed = relay.uninstall_transit(n)
+            return {"summary": "транзит снят" if removed else "транзит не нужен", "plan": plan}
+        provisioning.install_fleet_key(n, fleetkey.public_line(db))  # key-manage from here on
+        if reassign:
+            busy = relay.listening_ports(n)
+            for r in routes:
+                if chain.reassign_busy(db, r, busy):
+                    moved.append(r)
+            if moved:
+                db.commit()
+                plan = relay.build_transit_plan(routes, node)
+        try:
+            info = relay.install_transit(n, plan)
+        except provisioning.ProvisionError as e:
+            raise NodeOpError(str(e)) from None
+    if not node.key_installed:
+        node.key_installed = True
+        db.commit()
+    out = {"summary": relay.plan_summary(plan), "plan": plan, **info}
+    if moved:
+        # The chain ports moved: the gates and the other exit1 servers must follow.
+        gates: dict[int, Node] = {}
+        others: dict[int, Node] = {}
+        for r in moved:
+            for g in r.pool_gates:
+                gates.setdefault(g.id, g)
+            for t in r.transits:
+                if t.id != node.id:
+                    others.setdefault(t.id, t)
+        notes = [f"порты цепочки перенесены ({', '.join(r.name for r in moved)}) — заняты на сервере"]
+        if gates:
+            notes.append(refresh_gate_relays(db, list(gates.values())))
+        if others:
+            notes.append(refresh_transits(db, list(others.values()), reassign=False))
+        out["moved"] = "; ".join(notes)
+        out["summary"] += "; " + out["moved"]
+    return out

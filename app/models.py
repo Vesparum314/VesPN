@@ -549,6 +549,21 @@ class Route(Base):
     # Going away (its devices are marked «будет удалено»): still serves, but no longer
     # offered for new devices nor taken as a subscription device's home route.
     retiring: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0")
+    # Chain route: gate → exit1 → exit2. Clients enter through the gate pool; the
+    # gates forward (L4) to one of the route's exit1 servers (`transit_links`), which
+    # forwards (L4, own ports — an exit1 keeps serving its own routes untouched) to
+    # exit2 = the route's server pool, which must hold exactly ONE server: it carries
+    # the crypto identity, the accounts and the way out to the internet. Gates and
+    # exit1 servers only ever see ciphertext. `chain_pinned` pins the whole chain to
+    # three concrete servers: the gate `pin_gate_id` and the exit1 `pin_transit_id`.
+    chain: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0")
+    chain_pinned: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0")
+    pin_gate_id: Mapped[int | None] = mapped_column(
+        ForeignKey("nodes.id", ondelete="SET NULL"), nullable=True
+    )
+    pin_transit_id: Mapped[int | None] = mapped_column(
+        ForeignKey("nodes.id", ondelete="SET NULL"), nullable=True
+    )
     created_at: Mapped["DateTime"] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
     pool: Mapped["ExitPool | None"] = relationship("ExitPool", back_populates="routes")
@@ -558,6 +573,12 @@ class Route(Base):
     )
     # Access groups allowed to use this route. Empty = no client may use it.
     groups: Mapped[list["Group"]] = relationship(secondary=route_groups, back_populates="routes")
+    # Chain route: its exit1 servers (with failover priority) and the pinned pair.
+    transit_links: Mapped[list["RouteTransit"]] = relationship(
+        "RouteTransit", back_populates="route", cascade="all, delete-orphan"
+    )
+    pin_gate: Mapped["Node | None"] = relationship("Node", foreign_keys=[pin_gate_id])
+    pin_transit: Mapped["Node | None"] = relationship("Node", foreign_keys=[pin_transit_id])
 
     def allows(self, user) -> bool:
         """True if the user may make a config on this route. Staff (admin/operator)
@@ -574,7 +595,63 @@ class Route(Base):
 
     @property
     def gates(self) -> list["Node"]:
+        """Gates clients of this route enter through: the gate pool's, or — a pinned
+        chain — only the pinned gate (none if it left the pool)."""
+        gates = self.gate_pool.gates if self.gate_pool else []
+        if self.chain and self.chain_pinned:
+            return [g for g in gates if g.id == self.pin_gate_id]
+        return gates
+
+    @property
+    def pool_gates(self) -> list["Node"]:
+        """Every gate of the gate pool, pinning aside — whose relays to rebuild."""
         return self.gate_pool.gates if self.gate_pool else []
+
+    # --- chain (gate → exit1 → exit2) --------------------------------------
+    @property
+    def transits(self) -> list["Node"]:
+        """exit1 servers of a chain route in failover order (lower priority first)."""
+        links = sorted(self.transit_links, key=lambda l: (l.priority, l.node_id))
+        return [l.node for l in links if l.node is not None]
+
+    @property
+    def active_transits(self) -> list["Node"]:
+        """exit1 servers the gates may send the chain to: all of them, or the pinned one."""
+        ts = self.transits
+        if self.chain_pinned:
+            return [n for n in ts if n.id == self.pin_transit_id]
+        return ts
+
+    @property
+    def exit2(self) -> "Node | None":
+        """The chain's exit2 — the one server of its pool (None unless exactly one)."""
+        members = self.pool.members if self.pool else []
+        return members[0] if len(members) == 1 else None
+
+    @property
+    def chain_problem(self) -> str:
+        """Why the chain can't be built ('' = it can, or not a chain)."""
+        if not self.chain:
+            return ""
+        if self.gate_pool_id is None:
+            return "цепочке нужен пул гейтов"
+        if not self.transits:
+            return "не выбран ни один exit1"
+        n = len(self.pool.members) if self.pool else 0
+        if n == 0:
+            return "не выбран exit2"
+        if n > 1:
+            return f"exit2 — ровно один сервер, а в его пуле их {n}"
+        if self.exit2.id in {t.id for t in self.transits}:
+            return f"«{self.exit2.name}» не может быть одновременно exit1 и exit2"
+        if self.chain_pinned:
+            if not self.gates:
+                return "закреплённый гейт не входит в пул гейтов маршрута"
+            if not self.active_transits:
+                return "закреплённый exit1 не входит в цепочку"
+        if any(rp.chain_port is None for rp in self.protos):
+            return "у протокола нет порта на exit1 — выключите и включите его снова"
+        return ""
 
     @property
     def primary_gate(self) -> "Node | None":
@@ -653,6 +730,10 @@ class Route(Base):
         entry = "напрямую" if self.is_direct else (
             f"гейты:{self.gate_pool.name} ({len(self.gates)})" if self.gate_pool else "—"
         )
+        if self.chain:
+            ex2 = self.exit2
+            return (f"{entry} → exit1: {', '.join(n.name for n in self.active_transits) or '—'}"
+                    f" → exit2: {ex2.name if ex2 else '—'}")
         if self.pool:
             return f"{entry} → пул:{self.pool.name} ({len(self.pool.exits)} exit)"
         return f"{entry} → ?"
@@ -666,6 +747,8 @@ class Route(Base):
         """Why the route can't serve clients right now ('' = it can)."""
         if self.pool is None:
             return "нет пула выходов"
+        if self.chain_problem:
+            return self.chain_problem
         if not self.protos:
             return "не выбран ни один протокол"
         if not self.active_protocols:
@@ -708,6 +791,11 @@ class RouteProto(Base):
     dns_provider_id: Mapped[int | None] = mapped_column(
         ForeignKey("dns_providers.id", ondelete="SET NULL"), nullable=True
     )
+    # Chain routes only: the port exit1 servers listen on for this protocol and
+    # forward to exit2. Unique across all chains (app/chain.py) and kept clear of
+    # every port the servers use themselves, so an exit1 that is a regular exit of
+    # other routes keeps serving them as before.
+    chain_port: Mapped[int | None] = mapped_column(Integer, nullable=True)
 
     route: Mapped["Route"] = relationship("Route", back_populates="protos")
     dns_provider: Mapped["DnsProvider | None"] = relationship("DnsProvider")
@@ -723,6 +811,21 @@ class RouteProto(Base):
     @property
     def port(self) -> int:
         return self.route.port_for(self.protocol)
+
+
+class RouteTransit(Base):
+    """One exit1 server of a chain route. Any exit server will do: one that is
+    already a regular exit of other routes (it keeps serving them — the chain only
+    adds a forward on its own ports) or a free one dedicated to the chain. The gates
+    send the chain to the healthy exit1 with the lowest `priority`."""
+
+    __tablename__ = "route_transits"
+    route_id: Mapped[int] = mapped_column(ForeignKey("routes.id", ondelete="CASCADE"), primary_key=True)
+    node_id: Mapped[int] = mapped_column(ForeignKey("nodes.id", ondelete="CASCADE"), primary_key=True)
+    priority: Mapped[int] = mapped_column(Integer, default=100, server_default="100")
+
+    route: Mapped["Route"] = relationship("Route", back_populates="transit_links")
+    node: Mapped["Node"] = relationship("Node")
 
 
 class Group(Base):
@@ -1164,3 +1267,7 @@ def _user_gone(mapper, conn, target):  # noqa: ANN001
 @_event.listens_for(Node, "before_delete")
 def _node_gone(mapper, conn, target):  # noqa: ANN001
     conn.execute(TrafficDay.__table__.update().where(TrafficDay.node_id == target.id).values(node_id=None))
+    # A deleted server leaves the chains it was exit1 of and unpins them.
+    conn.execute(RouteTransit.__table__.delete().where(RouteTransit.node_id == target.id))
+    conn.execute(Route.__table__.update().where(Route.pin_gate_id == target.id).values(pin_gate_id=None))
+    conn.execute(Route.__table__.update().where(Route.pin_transit_id == target.id).values(pin_transit_id=None))
