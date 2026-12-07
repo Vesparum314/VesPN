@@ -30,7 +30,6 @@ from .awg import AWGManager
 from .models import (
     PROTO_AWG,
     PROTO_NAIVE,
-    PROTO_VLESS,
     TRAFFIC_KEEP_DAYS,
     Device,
     ExitPool,

@@ -1,7 +1,6 @@
 """Offline checks of chain routes (no SSH): run with the panel's venv python."""
 import os
 import pathlib
-import re
 import sqlite3
 import sys
 import tempfile
@@ -24,7 +23,7 @@ sys.path.insert(0, PROJ)
 
 from fastapi.testclient import TestClient  # noqa: E402
 
-from app import chain, jobs, main, models, nodes, park, relay, speed  # noqa: E402
+from app import chain, jobs, main, nodes, park, relay, speed  # noqa: E402
 from app import pool as pool_ops  # noqa: E402
 from app.db import SessionLocal  # noqa: E402
 from app.models import GatePool, Node, Route, RouteProto  # noqa: E402
@@ -252,6 +251,48 @@ with TestClient(main.app) as c:
     check(ch.chain_problem == "не выбран ни один exit1", ch.chain_problem)
     plan = pool_ops.gate_pool_plan(db, gp.id, gate=g1)
     check(f"c{ch.id}" not in plan["groups"] and any("ch" in x for x in plan["skipped"]), "broken chain skipped, not blocking")
+
+    # --- deleting the PINNED exit1 (another one left): unpinned, keeps running --
+    t3 = node("t3", "10.2.0.3")
+    x5 = node("x5", "10.3.0.5")
+    db.commit()
+    c.post("/admin/park/route", data={
+        "name": "ch3", "entry": f"gatepool:{gp.id}", "protocols": ["vless"], "client_port": "443",
+        "kind": "chain", "exit2_id": str(x5.id), "transit_ids": [str(t1.id), str(t3.id)],
+    }, follow_redirects=False)
+    db.expire_all()
+    ch3 = db.query(Route).filter_by(name="ch3").one()
+    c.post(f"/admin/routes/{ch3.id}/chain", data={
+        "exit2_id": str(x5.id), "pinned": "1", "pin_gate_id": str(g1.id), "pin_transit_id": str(t3.id),
+    }, follow_redirects=False)
+    db.expire_all()
+    check(db.get(Route, ch3.id).chain_pinned, "ch3 pinned to g1 + t3")
+    calls.clear()
+    r = c.post(f"/admin/nodes/{t3.id}/delete", follow_redirects=False)
+    check(r.status_code == 303, "delete pinned exit1")
+    db.expire_all()
+    ch3 = db.get(Route, ch3.id)
+    check(not ch3.chain_pinned and ch3.pin_gate_id is None and ch3.pin_transit_id is None, "whole pin dropped")
+    check([t.name for t in ch3.transits] == ["t1"] and ch3.chain_problem == "", f"chain keeps running ({ch3.chain_problem})")
+    check(("g1", "relay") in calls and ("g2", "relay") in calls, f"its gates rebuild the relay {calls}")
+    check(f"c{ch3.id}" in pool_ops.gate_pool_plan(db, gp.id, gate=g2)["groups"], "back on every gate")
+
+    # --- deleting exit2: exit1 transits and gates drop the chain -----------
+    calls.clear()
+    c.post(f"/admin/nodes/{x5.id}/delete", follow_redirects=False)
+    db.expire_all()
+    ch3 = db.get(Route, ch3.id)
+    check(ch3.chain_problem == "не выбран exit2", ch3.chain_problem)
+    check(("t1", "transit") in calls and ("g1", "relay") in calls, f"transit + relay rebuilt {calls}")
+    check(all(d["group"] != f"x{ch3.id}" for d in relay.build_transit_plan(chain.routes_via(db, t1), t1)["dnat"]),
+          "t1 no longer forwards ch3")
+
+    # --- an unrelated server: no relay/transit jobs -------------------------
+    calls.clear()
+    lone = node("lone", "10.9.0.1")
+    db.commit()
+    c.post(f"/admin/nodes/{lone.id}/delete", follow_redirects=False)
+    check(calls == [], f"nothing rebuilt for a server outside chains {calls}")
     db.close()
 
 # --- migration of an old DB (no chain columns / table) -----------------

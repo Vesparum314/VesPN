@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import json
 import re
-import time
 
 from sqlalchemy import (
     Boolean,
@@ -1267,7 +1266,12 @@ def _user_gone(mapper, conn, target):  # noqa: ANN001
 @_event.listens_for(Node, "before_delete")
 def _node_gone(mapper, conn, target):  # noqa: ANN001
     conn.execute(TrafficDay.__table__.update().where(TrafficDay.node_id == target.id).values(node_id=None))
-    # A deleted server leaves the chains it was exit1 of and unpins them.
+    # A deleted server leaves the chains it was exit1 of and unpins them — the whole
+    # pin goes (a chain pinned to a server that's gone would be pinned to nothing and
+    # drop out of the relay; unpinned it keeps running on its other gates/exit1).
     conn.execute(RouteTransit.__table__.delete().where(RouteTransit.node_id == target.id))
-    conn.execute(Route.__table__.update().where(Route.pin_gate_id == target.id).values(pin_gate_id=None))
-    conn.execute(Route.__table__.update().where(Route.pin_transit_id == target.id).values(pin_transit_id=None))
+    conn.execute(
+        Route.__table__.update()
+        .where((Route.pin_gate_id == target.id) | (Route.pin_transit_id == target.id))
+        .values(chain_pinned=False, pin_gate_id=None, pin_transit_id=None)
+    )

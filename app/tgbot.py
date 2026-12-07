@@ -334,7 +334,7 @@ def _send_backup() -> None:
         return
     note = f"🔐 Бэкап во вложении ({_mb(size)}), храните приватно."
     if size >= BACKUP_WARN:
-        note += f"\n⚠️ Размер близок к лимиту Telegram в 50 МБ."
+        note += "\n⚠️ Размер близок к лимиту Telegram в 50 МБ."
     for c in _cfg["chats"]:
         send_document(c, fname, data, caption=(stats + "\n\n" + note)[-1000:])
 
