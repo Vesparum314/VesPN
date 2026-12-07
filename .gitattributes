@@ -1,0 +1,2 @@
+# Shell scripts run under bash (tests/run.sh, also from WSL on Windows): LF always.
+*.sh text eol=lf

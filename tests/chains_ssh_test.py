@@ -215,8 +215,8 @@ class Sess:
         if "systemctl is-active vespn-relay" in cmd or "systemctl is-active vespn-transit" in cmd:
             return 0, "active\n", ""
         if "journalctl" in cmd and "grep active=" in cmd:
-            return 0, (f"vespn-relay: pool=eu active=['10.1.0.1'] (healthy=['10.1.0.1'])\n"
-                       f"vespn-relay: pool=ch/exit1 active=['10.1.0.1'] (healthy=['10.1.0.1', '10.2.0.1'])\n"), ""
+            return 0, ("vespn-relay: pool=eu active=['10.1.0.1'] (healthy=['10.1.0.1'])\n"
+                       "vespn-relay: pool=ch/exit1 active=['10.1.0.1'] (healthy=['10.1.0.1', '10.2.0.1'])\n"), ""
         if "/dev/tcp/" in cmd:
             return 0, "OPEN\n", ""
         if "nc -u" in cmd:

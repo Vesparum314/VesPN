@@ -25,6 +25,7 @@ import socket
 from datetime import datetime, timedelta, timezone
 
 from sqlalchemy.orm import Session
+from pathlib import Path
 
 from .models import (
     HIST_ABROAD,
@@ -42,41 +43,10 @@ log = logging.getLogger("vpnpanel.journal")
 KEEP_DAYS = 90
 DOWN_AFTER = 2  # consecutive failed Hub probes before a gate counts as down (for DNS)
 
-# Runs on the gate (python3 is there for the relay daemon): interface counters of
-# the default route + distinct client source IPs in conntrack towards relay ports.
-_GATE_METRICS = r'''
-import json, subprocess
-out = {"rx": None, "tx": None, "clients": None}
-try:
-    r = subprocess.run(["ip", "route", "show", "default"], capture_output=True, text=True).stdout.split()
-    ifc = r[r.index("dev") + 1]
-    out["rx"] = int(open("/sys/class/net/%s/statistics/rx_bytes" % ifc).read())
-    out["tx"] = int(open("/sys/class/net/%s/statistics/tx_bytes" % ifc).read())
-except Exception:
-    pass
-try:
-    cfg = json.load(open("/etc/vespn-relay/members.json"))
-    if cfg.get("version") == 2:
-        ports = {int(d["port"]) for d in cfg.get("dnat", [])} | {int(s["port"]) for s in cfg.get("sni", [])}
-    else:
-        ports = {int(p) for p in cfg.get("tcp_ports", []) + cfg.get("udp_ports", [])}
-    ct = subprocess.run(["conntrack", "-L"], capture_output=True, text=True)
-    if ct.returncode == 0:
-        srcs = set()
-        for line in ct.stdout.splitlines():
-            src = dport = None
-            for f in line.split():
-                if src is None and f.startswith("src="):
-                    src = f[4:]
-                elif dport is None and f.startswith("dport="):
-                    dport = int(f[6:])
-            if src and dport in ports:
-                srcs.add(src)
-        out["clients"] = len(srcs)
-except Exception:
-    pass
-print(json.dumps(out))
-'''
+# Runs on the gate each cycle (stdlib only; python3 is there for the relay daemon):
+# interface counters of the default route + distinct client source IPs in conntrack
+# towards relay ports. Code: app/remote/gate_metrics.py.
+_GATE_METRICS = (Path(__file__).parent / "remote" / "gate_metrics.py").read_text(encoding="utf-8")
 
 
 def _tcp_from_hub(host: str, port: int, timeout: float = 4.0) -> bool:

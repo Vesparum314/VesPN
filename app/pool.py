@@ -35,7 +35,6 @@ from .models import (
     PROTO_AWG,
     PROTO_NAIVE,
     PROTO_VLESS,
-    ROLE_EXIT,
     SYNC_PENDING,
     SYNC_SYNCED,
     SYNC_UNREACHABLE,
@@ -51,7 +50,6 @@ from .models import (
 from .nodes import (
     NodeOpError,
     _exit_needs_gate,
-    _gate_creds_for,
     _mgmt_paths,
     connect,
 )

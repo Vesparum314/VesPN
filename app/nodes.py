@@ -34,9 +34,8 @@ def _set_vless_label(link: str, label: str) -> str:
     base = link.split("#", 1)[0]
     return f"{base}#{label}" if label else base
 
-from . import fleetkey, provisioning
-from .awg import AWGManager
-from .models import PROTO_AWG, PROTO_VLESS, ROLE_EXIT, ROLE_GATE, Device, IssuedConfig, Node, Route
+from . import chain, fleetkey, provisioning
+from .models import ROLE_EXIT, ROLE_GATE, Node, Route
 from .node_ssh import NodeCredentials, SSHNode
 from .xui import XUIClient
 
@@ -67,27 +66,12 @@ def _creds(node: Node) -> NodeCredentials:
 
 def _chain_routes_via(sess: Session, node: Node) -> list[Route]:
     """Chain routes behind a gate pool that use `node` as an exit1."""
-    from .models import RouteTransit
-
-    return (
-        sess.query(Route)
-        .join(RouteTransit, RouteTransit.route_id == Route.id)
-        .filter(RouteTransit.node_id == node.id, Route.chain.is_(True), Route.gate_pool_id.isnot(None))
-        .order_by(Route.id)
-        .all()
-    )
+    return [r for r in chain.routes_via(sess, node) if r.gate_pool_id is not None]
 
 
 def _chain_routes_to(sess: Session, node: Node) -> list[Route]:
     """Chain routes behind a gate pool whose exit2 pool `node` is in."""
-    if node.pool_id is None:
-        return []
-    return (
-        sess.query(Route)
-        .filter(Route.pool_id == node.pool_id, Route.chain.is_(True), Route.gate_pool_id.isnot(None))
-        .order_by(Route.id)
-        .all()
-    )
+    return [r for r in chain.chain_routes_to(sess, node.pool_id) if r.gate_pool_id is not None]
 
 
 def _pinned_first(nodes: list[Node], pin_id: int | None) -> list[Node]:
@@ -315,22 +299,8 @@ def test_node(node: Node, allow_direct: bool = False) -> dict:
     return result
 
 
-# --- DB-aware orchestration (delegates to the pool layer) ---------------
-# These keep the names main.py imports (node_ops.*) but Model A routes a device
-# through a gate + an exit POOL, so the real work lives in `pool`. Imported
-# lazily because `pool` imports helpers from this module.
-def get_or_issue_config(db: Session, device: Device) -> IssuedConfig:
-    """Return the device's pool-wide config, creating it if needed."""
-    from . import pool
-
-    return pool.issue_for_device(db, device)
-
-
-def deprovision_device(db: Session, device: Device) -> None:
-    """Remove the device's clients/peers from every member of its pool(s)."""
-    from . import pool
-
-    pool.deprovision_device(db, device)
+# Device configs, pool exits and gate relays live in `pool` (it builds on the
+# connection helpers above); handlers call it directly.
 
 
 def _pick_awg_port() -> int:
@@ -367,10 +337,3 @@ def provision_node(db: Session, node: Node) -> dict:
         node.awg_endpoint_host = node.public_host
     db.commit()
     return {**info, "awg_port": awg_port, "awg": awg_info}
-
-
-def provision_gate_relay(db: Session, gate: Node) -> dict:
-    """Set a gate up as a health-checked L4 relay for its gate pool's route."""
-    from . import pool
-
-    return pool.provision_gate_relay(db, gate)
