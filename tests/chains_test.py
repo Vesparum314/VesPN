@@ -206,7 +206,11 @@ with TestClient(main.app) as c:
     html = r.text
     check("через транзит" in html and "Пулы транзита" in html and "транзит :" in html, "transit UI rendered")
     check("также выход" in html and "также транзит" in html, "two roles shown")
-    check('id="sc-t"' in html and 'data-pool="t' in html, "scheme has the transit column")
+    import json as _json
+    import re as _re
+    sd = _json.loads(_re.search(r'id="scheme-data">(.*?)</script>', html, _re.S).group(1))
+    check(len(sd["cols"]) == 3 and any(p["key"].startswith("t") for p in sd["cols"][1]["pools"])
+          and any(len(r["path"]) == 3 for r in sd["routes"]), "scheme has the transit column and a route through it")
     steps = park.readiness(ch, {}, "")
     check(any(s["t"] == "Серверы в пуле транзита" and s["ok"] for s in steps), "readiness: transit step")
 

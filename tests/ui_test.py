@@ -404,6 +404,8 @@ SEES["rc-1"].discard("exit-aeza")
 SEES["rc-2"].discard("exit-aeza")
 db.expire_all()
 snap = monitor.run_checks(db)
+for n, cc in ((bit, "NL"), (kz, "DE"), (claude, "NL")):  # where the exits come out
+    db.get(M.Node, n.id).egress_country = cc
 u = db.get(M.User, users["ivan"].id)
 u.password_hash = hash_password("Cl1entPass9")
 if not db.query(M.User).filter_by(username="admin").first():
@@ -419,6 +421,29 @@ with TestClient(app, base_url="https://testserver") as c:
     r = c2.get("/")
     check(r.status_code == 200 and "Маршрут vless-test сейчас не работает" in r.text and "«laptop»" in r.text
           and "доступно маршрутов: 2 из 3" in r.text, "client: outage banner, device states")
+    import json
+    import re
+    mj = json.loads(re.search(r'id="cmap-data">(.*?)</script>', r.text, re.S).group(1))
+    blob = json.dumps(mj, ensure_ascii=False)
+    MR = {x["name"]: x for x in mj["routes"]}
+    check(sorted(MR) == ["Claude-1", "admin-route", "vless-test"], f"client map: ivan's routes ({sorted(MR)})")
+    leak = [x for x in ("exit-bit", "exit-kz", "exit-aeza", "exit-dk", "exit-claude", "old-cloud-gate", "gate-ruvds",
+                        '"rc-1', "transit-dk", "rucloud", "203.0.113.") if x in blob]
+    check(not leak, f"client map: no server or pool names, no transit/exit addresses ({leak})")
+    check("198.51.100.1" in blob and "admin-route · 1" in blob and "Claude-1 · 2" in blob,
+          "client map: entries by address with their names in the app")
+    check(MR["admin-route"]["exit_now"] == ["nl"] and MR["admin-route"]["exit_all"] == ["nl", "de"]
+          and not MR["admin-route"]["transit"], f"client map: sites see NL now, DE is the spare ({MR['admin-route']})")
+    xp = next(p for p in mj["cols"][2]["pools"] if p["key"] == MR["admin-route"]["path"][-1])
+    check(xp["flags"] == ["nl", "de"] and [s["name"] for s in xp["servers"]] == ["основной", "резервный"]
+          and xp["servers"][0]["now"] and xp["servers"][1]["dot"] == "bad" and xp["servers"][1]["cc"] == "de",
+          f"client map: a two-country exit pool — flags, main/spare, «сейчас», the dead one ({xp})")
+    check(MR["Claude-1"]["transit"] and len(MR["Claude-1"]["path"]) == 3
+          and mj["cols"][1]["pools"][0]["servers"][0]["name"] == "сервер транзита", "client map: the route through a transit")
+    check(MR["vless-test"]["sev"] == "bad" and MR["vless-test"]["strands"] and all(x["broken"] for x in MR["vless-test"]["strands"])
+          and sorted(MR["vless-test"]["devs"]) == ["laptop", "phone"] and MR["admin-route"]["devs"] == ["phone"],
+          "client map: the down route is broken on every entry; devices per route")
+    check('data-map="' in r.text and "/static/scheme.js" in r.text, "client map: devices are linked to the map")
     r = c2.get("/devices/" + str(dev[("ivan", "laptop")].id))
     check(r.status_code == 200 and "сейчас не работает" in r.text and "все мои маршруты" in r.text,
           "client device page: the route is down, switch to the subscription")
@@ -427,6 +452,11 @@ with TestClient(app, base_url="https://testserver") as c:
           and 'data-impact="/admin/impact/route/' in r.text and "/move" in r.text and "основной" in r.text
           and 'data-rfilter="problems"' in r.text, "park: summary, filter, ops drawer, impact forms, order arrows")
     check("Сейчас · путь клиента через каждый вход" in r.text, "park: route card shows the path through each gate")
+    sd = json.loads(re.search(r'id="scheme-data">(.*?)</script>', r.text, re.S).group(1))
+    xs = {x["name"]: (p, x) for p in sd["cols"][2]["pools"] for x in p["servers"]}
+    check(xs["exit-bit"][1]["now"] and not xs["exit-kz"][1]["now"] and xs["exit-bit"][0]["flags"] == ["nl", "de"]
+          and not xs["exit-claude"][1]["now"] and xs["exit-claude"][0]["flags"] == [],
+          "park scheme: «сейчас» at the active exit of a pool of several, flags for a mixed-country pool")
     r = c.get(f"/admin/impact/route/{rt.id}")
     check(r.status_code == 200 and "Удалить маршрут «vless-test»" in r.text and 'data-confirm-name="vless-test"' in r.text
           and "olga, petr" in r.text and 'name="announce"' in r.text, "impact dialog for a route: people, typed confirm")

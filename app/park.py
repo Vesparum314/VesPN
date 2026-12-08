@@ -229,9 +229,10 @@ _WORSE = {"off": -1, "ok": 0, "warn": 1, "bad": 2}
 def monitor_view(snap: dict | None, routes: list[Route], health: dict[int, dict]) -> dict:
     """What the last monitor check adds to «Парк» (app/monitor.py):
     states {route id: ok|warn|bad|off} — the worse of setup health and the live check;
-    diag {route id: card}; paths {route id: [{gate, ok, why, hops: [{name, ok}], tail}]}
-    — the client path through each entry gate (through a transit: gate → transit
-    server → the server its daemon sends to); exit1 {route id: [servers every gate of
+    diag {route id: card}; paths {route id: [{gate, ok, why, hops: [{name, ok}], tail,
+    active, beyond}]} — the client path through each entry gate (through a transit:
+    gate → transit server → the server its daemon sends to; `active` — the servers the
+    gate sends to now, `beyond` — where the active transit server sends); exit1 {route id: [servers every gate of
     the route sees — candidates for its transit pool]}; dead — exits nobody sees;
     at — when it was checked."""
     from . import monitor
@@ -263,16 +264,17 @@ def monitor_view(snap: dict | None, routes: list[Route], health: dict[int, dict]
             why = "не видит ни одного " + ("сервера транзита" if e.get("chain") else "выхода")
         else:
             why = ""
-        beyond, tail = None, None
+        beyond, tail, past = None, None, []
         if e.get("chain"):  # transit → the server its daemon sends to
             xs = e.get("exits", [])
             on = next((x for x in xs if x["name"] in act), None) or (xs[0] if xs else None)
             if on is not None:
-                beyond = ", ".join(on.get("beyond") or []) or None
+                past = list(on.get("beyond") or [])
+                beyond = ", ".join(past) or None
                 tail = bool(on.get("beyond")) if on.get("transit") == "active" else None
         paths.setdefault(rid, []).append({"gate": e.get("gate"), "ok": ok, "unknown": bool(e.get("unknown")),
                                           "why": why, "hops": hops, "exit2": beyond or e.get("pool"),
-                                          "tail": tail})
+                                          "tail": tail, "active": list(act), "beyond": past})
     cells = m.get("cells") or {}
     exit1: dict[int, list[str]] = {}
     for r in routes:
@@ -290,44 +292,92 @@ def monitor_view(snap: dict | None, routes: list[Route], health: dict[int, dict]
 ROUTE_COLORS = ("#C9A24A", "#B784C9", "#7FA7C9", "#8DB06A", "#E07A5F", "#5FB3A9", "#D98CB3", "#A9A15F")
 
 
+def _now(routes: list[Route], paths: dict) -> tuple[set, set]:
+    """Where traffic goes right now by the last check: ({(transit pool id, server name)},
+    {(exit pool id, server name)}) — the servers the gates send to, and for a route
+    through a transit the servers its active transit server sends to."""
+    now_t, now_e = set(), set()
+    for r in routes:
+        ps = paths.get(r.id) or []
+        first = {n for p in ps for n in p.get("active") or []}
+        if r.chain:
+            now_t |= {(r.transit_pool_id, n) for n in first}
+            now_e |= {(r.pool_id, n) for p in ps for n in p.get("beyond") or []}
+        else:
+            now_e |= {(r.pool_id, n) for n in first}
+    return now_t, now_e
+
+
+def _strands(r: Route, paths: dict) -> list[dict]:
+    """One strand per entry gate: broken = the last check saw no working path through it
+    (None — not checked / couldn't tell)."""
+    by_gate = {p["gate"]: p for p in paths.get(r.id) or []}
+    return [{"id": g.id, "broken": (by_gate[g.name]["ok"] is False and not by_gate[g.name]["unknown"])
+             if g.name in by_gate else None} for g in r.gates]
+
+
+def _tail_broken(r: Route, paths: dict) -> bool:
+    tails = [p["tail"] for p in paths.get(r.id) or [] if p.get("tail") is not None]
+    return bool(tails) and not any(tails)
+
+
+def _ccs(nodes) -> list[str]:
+    out: list[str] = []
+    for n in nodes:
+        cc = (n.egress_country or "").lower()
+        if cc and cc not in out:
+            out.append(cc)
+    return out
+
+
 def scheme(routes: list[Route], gate_pools: list, transit_pools: list, exit_pools: list,
            mon: dict, gst: dict[int, dict]) -> dict:
-    """The «Схема» view: columns of POOLS (gates → transit → exits) with their servers,
-    routes as coloured lines through them — one strand per entry gate, broken where
-    the last check saw it broken. {gates, transits, exits: [{key, id, name, servers:
-    [{id, name, ip, dot, cc, egress, also}], routes}], routes: [{id, name, color,
-    protos, sev, word, path: [keys], strands: [{gate, broken}], tail_broken}]}"""
+    """The «Схема» view for app/static/scheme.js: columns of POOLS (gates → transit →
+    exits) with their servers, routes as coloured lines through them — one strand per
+    entry gate, broken where the last check saw it broken. {cols: [{title, sub, pools:
+    [{key, name, meta, flags, servers: [{id, name, sub, dot, also, now, cc}]}]}],
+    routes: [{id, name, color, protos, paused, sev, word, path: [keys], direct,
+    strands: [{id, broken}], tail_broken}], names: {key: pool name}}. `now` marks the
+    server traffic goes through right now — only in a pool of several."""
     dead = set(mon.get("dead") or [])
+    paths = mon.get("paths") or {}
+    now_t, now_e = _now(routes, paths)
 
-    def srv(n, also="", exit_=False):
+    def srv(n, also="", exit_=False, now=False):
         if n.is_gate:
             st = gst.get(n.id, {})
             dot = "ok" if st.get("live", True) and st.get("probed") else ("warn" if not st.get("probed") else "bad")
         else:
             dot = "bad" if n.name in dead or n.sync_state == "unreachable" else (
                 "ok" if n.sync_state == "synced" else "warn")
-        return {"id": n.id, "name": n.name, "ip": n.public_host, "dot": dot, "also": also,
-                "cc": (n.egress_country or "").lower() if exit_ else "",
-                "egress": n.egress_ip if exit_ and n.egress_ip and n.egress_ip != n.public_host else ""}
+        egress = n.egress_ip if exit_ and n.egress_ip and n.egress_ip != n.public_host else ""
+        return {"id": n.id, "name": n.name, "sub": (n.public_host or "") + (f" → выход {egress}" if egress else ""),
+                "dot": dot, "also": also, "now": now, "cc": (n.egress_country or "").lower() if exit_ else ""}
 
     used_g = {r.gate_pool_id for r in routes if r.gate_pool_id}
     used_t = {r.transit_pool_id for r in routes if r.transit_pool_id}
     used_e = {r.pool_id for r in routes if r.pool_id}
     gates = [{"key": f"g{gp.id}", "id": gp.id, "name": gp.name, "used": gp.id in used_g,
-              "servers": [srv(g) for g in gp.gates]} for gp in gate_pools]
-    transits = [{"key": f"t{tp.id}", "id": tp.id, "name": tp.name, "used": tp.id in used_t,
-                 "servers": [srv(n, "также выход" if n.pool_id else "") for n in tp.nodes]} for tp in transit_pools]
-    exits = [{"key": f"e{ep.id}", "id": ep.id, "name": ep.name, "used": ep.id in used_e,
-              "servers": [srv(n, "также транзит" if n.transit_pool_id else "", True)
-                          for n in sorted(ep.members, key=lambda n: (n.priority, n.id))]} for ep in exit_pools]
+              "meta": f"{len(gp.gates)} серв.", "servers": [srv(g) for g in gp.gates]} for gp in gate_pools]
+    transits = []
+    for tp in transit_pools:
+        ns = tp.nodes
+        transits.append({"key": f"t{tp.id}", "id": tp.id, "name": tp.name, "used": tp.id in used_t,
+                         "meta": f"{len(ns)} серв.",
+                         "servers": [srv(n, "также выход" if n.pool_id else "", now=len(ns) > 1 and (tp.id, n.name) in now_t)
+                                     for n in ns]})
+    exits = []
+    for ep in exit_pools:
+        ms = sorted(ep.members, key=lambda n: (n.priority, n.id))
+        ccs = _ccs(ms)
+        exits.append({"key": f"e{ep.id}", "id": ep.id, "name": ep.name, "used": ep.id in used_e,
+                      "meta": f"{len(ms)} серв.", "flags": ccs if len(ccs) > 1 else [],
+                      "servers": [srv(n, "также транзит" if n.transit_pool_id else "", True,
+                                      now=len(ms) > 1 and (ep.id, n.name) in now_e) for n in ms]})
     out_routes = []
     for i, r in enumerate(routes):
         path = ([f"g{r.gate_pool_id}"] if r.gate_pool_id else []) + \
                ([f"t{r.transit_pool_id}"] if r.transit_pool_id else []) + ([f"e{r.pool_id}"] if r.pool_id else [])
-        paths = {p["gate"]: p for p in (mon.get("paths") or {}).get(r.id, [])}
-        strands = [{"gate": g.id, "broken": (paths[g.name]["ok"] is False and not paths[g.name]["unknown"])
-                    if g.name in paths else None} for g in r.gates]
-        tails = [p["tail"] for p in paths.values() if p.get("tail") is not None]
         d = (mon.get("diag") or {}).get(r.id)
         sev = (mon.get("states") or {}).get(r.id, "ok")
         out_routes.append({
@@ -336,7 +386,106 @@ def scheme(routes: list[Route], gate_pools: list, transit_pools: list, exit_pool
             "sev": "off" if not r.enabled else sev,
             "word": "выключен" if not r.enabled else (d["kind_label"] if d and d.get("sev") != "info" else (
                 "работает" if sev == "ok" else "есть замечания")),
-            "path": path, "direct": r.is_direct, "strands": strands,
-            "tail_broken": bool(tails) and not any(tails),
+            "path": path, "direct": r.is_direct, "strands": _strands(r, paths),
+            "tail_broken": _tail_broken(r, paths),
         })
-    return {"gates": gates, "transits": transits, "exits": exits, "routes": out_routes}
+    names = {p["key"]: p["name"] for p in gates + transits + exits}
+    return {"cols": [{"title": "Пулы гейтов", "sub": "вход, RU", "pools": gates},
+                     {"title": "Пулы транзита", "sub": "пересылка, не расшифровывают", "pools": transits},
+                     {"title": "Пулы выходов", "sub": "выход в интернет", "pools": exits}],
+            "routes": out_routes, "names": names, "has_transit": bool(transit_pools)}
+
+
+def _servers(n: int) -> str:
+    word = "сервер" if n % 10 == 1 and n % 100 != 11 else (
+        "сервера" if n % 10 in (2, 3, 4) and n % 100 not in (12, 13, 14) else "серверов")
+    return f"{n} {word}"
+
+
+def _rank(i: int, total: int, single: str) -> str:
+    if total == 1:
+        return single
+    return "основной" if i == 0 else ("резервный" if i == 1 else f"резервный {i}")
+
+
+def client_map(routes: list[Route], snap: dict | None, states: dict[int, str],
+               devices: dict[int, list[str]]) -> dict:
+    """The «Карта маршрутов» on a client's «Устройства» — the same picture as the admin
+    scheme, but only the client's routes and nothing internal: no server or pool
+    names, no transit/exit addresses. Entries show their address (it is in the
+    client's config anyway) and the names the routes have in the client's app
+    («Claude-1 · 1»); transit and exit servers are «основной / резервный», exits carry
+    the country sites see. `snap` — a FRESH monitor snapshot or None: without it
+    nothing is claimed about what works (no dots, no breaks). Same format as `scheme`
+    plus per route {word, sev, transit, devs, exit_now: [cc], exit_all: [cc]}."""
+    mon = monitor_view(snap, routes, {}) if snap else {}
+    paths = mon.get("paths") or {}
+    dead = set(mon.get("dead") or [])
+    now_t, now_e = _now(routes, paths)
+    reach = {e.get("gate_id"): e.get("reach", True) for e in (snap or {}).get("routes", [])}
+
+    def dot(n) -> str:
+        if not snap:
+            return ""
+        if n.is_gate:
+            return "bad" if reach.get(n.id) is False else ("ok" if n.id in reach else "")
+        return "bad" if n.name in dead or n.sync_state == "unreachable" else "ok"
+
+    gates: dict[int, dict] = {}
+    transits: dict[int, dict] = {}
+    exits: dict[int, dict] = {}
+    labels: dict[int, list[str]] = {}
+    for r in routes:
+        for i, n in enumerate(r.entry_points, 1):
+            labels.setdefault(n.id, []).append(f"{r.name} · {i}")
+    for r in routes:
+        if r.gate_pool is not None and r.gates:
+            gp = gates.setdefault(r.gate_pool_id, {"key": f"g{r.gate_pool_id}", "name": "Вход", "ids": []})
+            gp["ids"] += [g.id for g in r.gates if g.id not in gp["ids"]]
+        if r.chain and r.transit_pool is not None and r.transit_pool_id not in transits:
+            ns = r.transit_pool.nodes
+            transits[r.transit_pool_id] = {
+                "key": f"t{r.transit_pool_id}", "name": "Транзит",
+                "meta": _servers(1) if len(ns) == 1 else ("основной + резерв" if len(ns) == 2 else f"основной + {len(ns) - 1} резервных"),
+                "servers": [{"id": n.id, "name": _rank(i, len(ns), "сервер транзита"), "dot": dot(n),
+                             "sub": "недоступен" if dot(n) == "bad" else "",
+                             "now": len(ns) > 1 and (r.transit_pool_id, n.name) in now_t} for i, n in enumerate(ns)]}
+        if r.pool is not None and r.pool_id not in exits:
+            ms = sorted(r.pool.members, key=lambda n: (n.priority, n.id))
+            ccs = _ccs(ms)
+            exits[r.pool_id] = {
+                "key": f"e{r.pool_id}", "name": "Выход", "countries": bool(ccs), "flags": ccs,
+                "meta": _servers(len(ms)),
+                "servers": [{"id": n.id, "name": _rank(i, len(ms), "сервер выхода"), "dot": dot(n),
+                             "sub": "недоступен" if dot(n) == "bad" else "",
+                             "cc": (n.egress_country or "").lower() if len(ccs) > 1 else "",
+                             "now": len(ms) > 1 and (r.pool_id, n.name) in now_e} for i, n in enumerate(ms)]}
+    by_id = {g.id: g for r in routes for g in r.gates}
+    gate_pools = []
+    for gp in gates.values():
+        gate_pools.append({"key": gp["key"], "name": gp["name"], "meta": _servers(len(gp["ids"])),
+                           "servers": [{"id": gid, "name": by_id[gid].public_host or "", "dot": dot(by_id[gid]),
+                                        "sub": "в приложении: " + ", ".join(labels.get(gid, []))} for gid in gp["ids"]]})
+    out = []
+    for i, r in enumerate(routes):
+        path = ([f"g{r.gate_pool_id}"] if r.gate_pool_id in gates else []) + \
+               ([f"t{r.transit_pool_id}"] if r.chain and r.transit_pool_id in transits else []) + \
+               ([f"e{r.pool_id}"] if r.pool_id in exits else [])
+        st = states.get(r.id, "")
+        base, ack = st.split("_")[0], st.endswith("_ack")
+        word = {"ok": "работает", "warn": "работает с перебоями", "bad": "не работает"}.get(base, "")
+        if word and ack and base != "ok":
+            word += " — мы уже чиним"
+        ms = sorted(r.pool.members, key=lambda n: (n.priority, n.id)) if r.pool else []
+        now = [n for n in ms if (r.pool_id, n.name) in now_e] if snap else []
+        out.append({"name": r.name, "color": ROUTE_COLORS[i % len(ROUTE_COLORS)], "path": path,
+                    "direct": r.is_direct, "paused": not r.active_protocols,
+                    "strands": [s if snap else {"id": s["id"], "broken": None} for s in _strands(r, paths)]
+                    if r.gate_pool_id in gates else [],
+                    "tail_broken": bool(snap) and _tail_broken(r, paths),
+                    "sev": base, "word": word, "transit": r.chain, "devs": devices.get(r.id, []),
+                    "exit_now": _ccs(now), "exit_all": _ccs(ms)})
+    return {"cols": [{"title": "Вход", "sub": "сюда подключается приложение", "pools": gate_pools},
+                     {"title": "Транзит", "sub": "пересылка, без расшифровки", "pools": list(transits.values())},
+                     {"title": "Выход в интернет", "sub": "сайты видят вас здесь", "pools": list(exits.values())}],
+            "routes": out, "at": (snap or {}).get("at")}
