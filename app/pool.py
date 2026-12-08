@@ -337,7 +337,7 @@ def provision_pool_exit(db: Session, node: Node, only_missing: bool = False) -> 
         raise NodeOpError(
             "у пула нет гейта: заведите пул гейтов и маршрут (пул→гейты) до раскатки выхода"
             if not chain.chain_routes_to(db, node.pool_id) else
-            "у цепочки нет пути управления к exit2: нужен гейт в пуле гейтов и хотя бы один exit1"
+            "нет пути управления к выходу за транзитом: нужен гейт в пуле гейтов и сервер в пуле транзита"
         )
 
     from . import jobs, naive
@@ -405,6 +405,9 @@ def provision_pool_exit(db: Session, node: Node, only_missing: bool = False) -> 
             else:
                 res = naive.install(n, db, pool)
                 installed.append(f"NaiveProxy :443 ({', '.join(res['domains'])})")
+        from .nodes import note_egress
+
+        note_egress(db, node, n)  # where it goes out to the internet (flag on «Парк»)
         jobs.step("Служебное: fail2ban, TG-прокси", node)
         provisioning.disable_fail2ban(n)      # never ban the gate/panel
         try:
@@ -436,15 +439,15 @@ def provision_pool_exit(db: Session, node: Node, only_missing: bool = False) -> 
         out["relay"] = refresh_pool_relays(db, pool)
         jobs.note(out["relay"], node)
     if chain.routes_via(db, node):
-        jobs.step("Транзит цепочки", node)
-        # Also an exit1 of chains: (re)install its transit — its own services above
+        jobs.step("Транзит", node)
+        # Also a transit server: (re)install its transit — its own services above
         # are not affected by it.
         try:
             t = provision_transit(db, node)
             out["transit"] = t.get("summary", "")
         except Exception as e:
             log.warning("transit on %s failed: %s", node.name, e)
-            out["transit"] = f"транзит цепочки не поднят: {e}"
+            out["transit"] = f"транзит не поднят: {e}"
     return out
 
 
@@ -453,17 +456,23 @@ def refresh_pool_relays(db: Session, pool: ExitPool) -> str:
     became ready, so the gates start sending clients to it). Returns a short note
     for the job message; a gate that fails is named, the others still get it.
 
-    A chain's exit2 pool needs nothing here: its gates point at the exit1 servers
-    and their transit at exit2 whatever its state (and «Применить» refreshes them)."""
+    A pool behind a transit pool: the transit servers are the ones that send clients
+    to it — they get the new member list instead of the gates."""
     gates: dict[int, Node] = {}
+    transits: dict[int, Node] = {}
     for r in db.query(Route).filter(Route.pool_id == pool.id).all():
         if r.chain:
+            for t in r.transits:
+                transits.setdefault(t.id, t)
             continue
         for g in r.pool_gates:
             gates.setdefault(g.id, g)
-    if not gates:
-        return ""
-    return refresh_gate_relays(db, list(gates.values()))
+    notes = []
+    if gates:
+        notes.append(refresh_gate_relays(db, list(gates.values())))
+    if transits:
+        notes.append(refresh_transits(db, list(transits.values())))
+    return "; ".join(notes)
 
 
 def refresh_gate_relays(db: Session, gates: list[Node]) -> str:
@@ -480,7 +489,7 @@ def refresh_gate_relays(db: Session, gates: list[Node]) -> str:
 
 
 def refresh_transits(db: Session, nodes: list[Node], reassign: bool = True) -> str:
-    """Re-push (or remove, if no chain uses it any more) the transit on exit1 servers."""
+    """Re-push (or remove, if it forwards no route any more) the transit on transit servers."""
     failed = []
     for n in nodes:
         try:
@@ -489,7 +498,7 @@ def refresh_transits(db: Session, nodes: list[Node], reassign: bool = True) -> s
             log.warning("transit refresh on %s failed: %s", n.name, e)
             failed.append(n.name)
     ok = len(nodes) - len(failed)
-    return f"транзит обновлён на exit1: {ok} из {len(nodes)}" + (
+    return f"транзит обновлён: {ok} из {len(nodes)}" + (
         f" (не удалось: {', '.join(failed)})" if failed else "")
 
 
@@ -960,15 +969,15 @@ def provision_gate_relay(db: Session, gate: Node) -> dict:
     return {"summary": relay.plan_summary(plan), "plan": plan, **info}
 
 
-# --- chain transit on an exit1 ---------------------------------------------
+# --- transit on a transit-pool server ------------------------------------------
 def provision_transit(db: Session, node: Node, reassign: bool = True) -> dict:
-    """Install, refresh or remove the chain transit on exit1 `node` (see
-    app/relay.py): the forward of every chain it is an exit1 of to that chain's
-    exit2, on the chains' own ports. Nothing else on the server is touched, so an
-    exit1 that is a regular exit of other routes keeps serving them.
+    """Install, refresh or remove the transit on `node` (see app/relay.py): the
+    forward of every route of its transit pool to the route's server pool, on the
+    routes' own transit ports. Nothing else on the server is touched, so a transit
+    server that is an ordinary exit of a server pool keeps serving it.
 
-    A chain port some service on the server already listens on is moved to a free
-    one (`reassign`); the gates and the other exit1 servers of that chain are then
+    A transit port some service on the server already listens on is moved to a free
+    one (`reassign`); the gates and the other transit servers of that route are then
     refreshed too, so they follow."""
     from . import relay
 
@@ -1005,7 +1014,7 @@ def provision_transit(db: Session, node: Node, reassign: bool = True) -> dict:
         db.commit()
     out = {"summary": relay.plan_summary(plan), "plan": plan, **info}
     if moved:
-        # The chain ports moved: the gates and the other exit1 servers must follow.
+        # The transit ports moved: the gates and the other transit servers must follow.
         gates: dict[int, Node] = {}
         others: dict[int, Node] = {}
         for r in moved:
@@ -1014,7 +1023,7 @@ def provision_transit(db: Session, node: Node, reassign: bool = True) -> dict:
             for t in r.transits:
                 if t.id != node.id:
                     others.setdefault(t.id, t)
-        notes = [f"порты цепочки перенесены ({', '.join(r.name for r in moved)}) — заняты на сервере"]
+        notes = [f"порты транзита перенесены ({', '.join(r.name for r in moved)}) — заняты на сервере"]
         if gates:
             notes.append(refresh_gate_relays(db, list(gates.values())))
         if others:

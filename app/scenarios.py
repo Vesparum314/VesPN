@@ -33,11 +33,12 @@ def _routes_of(db: Session, pool_id: int | None) -> list[Route]:
 
 
 def _gates(routes: list[Route]) -> list[Node]:
+    """The servers right in front of the pool — the ones that must reach its exits:
+    the gates, or for a route through a transit pool its transit servers."""
     out: dict[int, Node] = {}
     for r in routes:
-        if not r.chain:
-            for g in r.pool_gates:
-                out.setdefault(g.id, g)
+        for g in (r.transits if r.chain else r.pool_gates):
+            out.setdefault(g.id, g)
     return list(out.values())
 
 
@@ -63,6 +64,9 @@ def preflight(db: Session, node: Node, pool: ExitPool, replace: Node | None = No
     old_routes = _routes_of(db, node.pool_id) if node.pool_id != pool.id else []
     new_routes = _routes_of(db, pool.id)
     gates = _gates(new_routes)
+    tr = any(r.chain for r in new_routes)  # the servers in front are a transit pool's
+    Who, who_of, who_one = (("Серверы транзита", "серверов транзита", "сервер транзита") if tr
+                            else ("Гейты", "гейтов", "гейт"))
 
     if node.is_gate:
         add("no", "Это гейт", "переносить между пулами выходов можно только выходы")
@@ -70,10 +74,9 @@ def preflight(db: Session, node: Node, pool: ExitPool, replace: Node | None = No
         add("no", "На сервере идёт операция", "дождитесь её окончания")
     if node.pool_id == pool.id and replace is None:
         add("no", f"Сервер уже в пуле «{pool.name}»")
-    if any(r.chain for r in old_routes):
-        add("no", "Сервер — exit2 цепочки", "его меняют в карточке цепочки (поле exit2)")
-    if any(r.chain for r in new_routes):
-        add("no", f"Пул «{pool.name}» — exit2 цепочки", "у цепочки ровно один exit2 — меняйте его в карточке маршрута")
+    if node.transit_pool_id and any(r.transit_pool_id == node.transit_pool_id for r in new_routes):
+        add("warn", "Сервер — в пуле транзита этого же маршрута",
+            "транзит маршрута не может слать на самого себя: как сервер транзита он перестанет его нести")
     if not new_routes:
         add("warn", f"У пула «{pool.name}» нет маршрутов",
             "сервер просто войдёт в пул; раскатывать нечего, пока нет маршрута")
@@ -97,12 +100,12 @@ def preflight(db: Session, node: Node, pool: ExitPool, replace: Node | None = No
                     ok = False
                 (seen if ok else missed).append(g.name)
         if not missed:
-            add("ok", f"Гейты пула «{pool.name}» видят сервер", f"{', '.join(seen)} — по SSH, прямо сейчас")
+            add("ok", f"{Who} пула «{pool.name}» видят сервер", f"{', '.join(seen)} — по SSH, прямо сейчас")
         elif seen:
-            add("warn", f"Сервер виден не со всех гейтов пула «{pool.name}»",
+            add("warn", f"Сервер виден не со всех {who_of} пула «{pool.name}»",
                 f"видят: {', '.join(seen)}; не видят: {', '.join(missed)} — через них маршрут его не получит")
         else:
-            add("no", f"Ни один гейт пула «{pool.name}» не видит сервер", f"{', '.join(missed)} — по SSH, прямо сейчас")
+            add("no", f"Ни один {who_one} пула «{pool.name}» не видит сервер", f"{', '.join(missed)} — по SSH, прямо сейчас")
 
     # the old route keeps a live exit?
     for r in old_routes:
@@ -126,7 +129,7 @@ def preflight(db: Session, node: Node, pool: ExitPool, replace: Node | None = No
             f"Если новый сервер не пройдёт проверку — старый останется на месте")
     via = chain.routes_via(db, node)
     if via:
-        add("ok", "Останется exit1 цепочек", f"{', '.join(r.name for r in via)} — транзит переустановится")
+        add("ok", "Останется сервером транзита", f"{', '.join(r.name for r in via)} — транзит переустановится")
 
     port, label = traffic_port(pool) if new_routes else (0, "")
     plan = []
@@ -138,7 +141,7 @@ def preflight(db: Session, node: Node, pool: ExitPool, replace: Node | None = No
     plan.append(f"Раскатать как клон пула «{pool.name}»: протоколы, ключи, учётки клиентов"
                 + (" — в релей сервер попадёт только после успеха" if gates else ""))
     if gates and port:
-        plan.append(f"Проверить с гейтов ({', '.join(g.name for g in gates)}) порт {label} :{port}")
+        plan.append(f"Проверить с {who_of} ({', '.join(g.name for g in gates)}) порт {label} :{port}")
     if replace is not None:
         plan.append(f"Убрать «{replace.name}» из пула и пересобрать релей")
     return {
@@ -172,13 +175,12 @@ def run_move(db: Session, node: Node, pool_id: int, replace_id: int | None = Non
         node.pool_id = pool.id
         node.sync_state = SYNC_PENDING
         db.commit()
-        if old_routes:
-            gates = _gates(old_routes)
-            if gates:
-                jobs.step("Релей старого пула без этого сервера", node)
-                msg = pool_ops.refresh_gate_relays(db, gates)
-                jobs.note(msg, node)
-                notes.append("старый пул: " + msg)
+        old_pool = db.get(ExitPool, old_pid) if old_pid else None
+        if old_routes and old_pool is not None and _gates(old_routes):
+            jobs.step("Релей старого пула без этого сервера", node)
+            msg = pool_ops.refresh_pool_relays(db, old_pool)
+            jobs.note(msg, node)
+            notes.append("старый пул: " + msg)
     jobs.step("Раскатка в новом пуле", node)
     if not _routes_of(db, pool.id):
         notes.append(f"сервер в пуле «{pool.name}»; у пула нет маршрутов — раскатка не нужна")
@@ -195,7 +197,7 @@ def run_move(db: Session, node: Node, pool_id: int, replace_id: int | None = Non
     port, label = traffic_port(pool)
     gates = _gates(_routes_of(db, pool.id))
     if gates and port:
-        jobs.step("Проверка с гейтов", node)
+        jobs.step("Проверка с серверов перед пулом", node)
         missed = []
         for g in gates:
             try:
@@ -207,7 +209,7 @@ def run_move(db: Session, node: Node, pool_id: int, replace_id: int | None = Non
             if not ok:
                 missed.append(g.name)
         if len(missed) == len(gates):
-            raise RuntimeError(f"ни один гейт не видит сервер на {label} :{port} ({', '.join(missed)}) — "
+            raise RuntimeError(f"ни один сервер перед пулом не видит его на {label} :{port} ({', '.join(missed)}) — "
                                f"он развёрнут в «{pool.name}», но клиентов не получит"
                                + (" ; старый сервер оставлен в пуле" if replace_id else ""))
         if missed:
@@ -220,7 +222,7 @@ def run_move(db: Session, node: Node, pool_id: int, replace_id: int | None = Non
             old.sync_state = SYNC_PENDING
             db.commit()
             if gates:
-                msg = pool_ops.refresh_gate_relays(db, gates)
+                msg = pool_ops.refresh_pool_relays(db, pool)
                 jobs.note(msg, node)
             notes.append(f"«{old.name}» убран из пула — его сервисы на сервере остались")
     return "; ".join(notes)

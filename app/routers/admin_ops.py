@@ -94,7 +94,7 @@ def admin_node_relay(request: Request, node_id: int, db: Session = Depends(get_d
 
 @router.post("/admin/nodes/{node_id}/transit")
 def admin_node_transit(request: Request, node_id: int, db: Session = Depends(get_db)):
-    """(Re)install the chain transit on this exit1 (a retry)."""
+    """(Re)install the transit on this transit server (a retry)."""
     if not require_staff(request, db):
         return RedirectResponse("/", status_code=HTTP_303_SEE_OTHER)
     n = db.get(Node, node_id)
@@ -128,8 +128,7 @@ def admin_scenarios(request: Request, kind: str = "", node: str = "", pool: str 
     n = db.get(Node, nid) if nid else None
     p = db.get(ExitPool, pid) if pid else None
     exits = db.query(Node).filter(Node.role == ROLE_EXIT).order_by(Node.name).all()
-    pools = [ep for ep in db.query(ExitPool).order_by(ExitPool.name)
-             if not any(r.chain for r in ep.routes)]
+    pools = db.query(ExitPool).order_by(ExitPool.name).all()
     pre = scenarios.preflight(db, n, p, replace=old) if (n and p and check) else None
     running = None
     if run.isdigit():

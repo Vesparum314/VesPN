@@ -492,7 +492,7 @@ def _monitored_nodes(db: Session) -> list[Node]:
     for r in db.query(Route).order_by(Route.id).all():
         if not r.enabled or r.pool is None:
             continue
-        mids = list(r.active_transits) if r.chain else []  # a chain's exit1 servers
+        mids = list(r.active_transits) if r.chain else []  # the transit servers
         for n in list(r.gates) + mids + sorted(r.pool.members, key=lambda m: (m.priority, m.id)):
             seen.setdefault(n.id, n)
     return list(seen.values())
@@ -696,8 +696,8 @@ def _gate_tcp_targets(db: Session, gate: Node) -> list[tuple[int, str, int]]:
         if r.pool is None:
             continue
         if r.chain:
-            # The gate connects to the chain's exit1 servers, on the chain port (which
-            # exit1 forwards to exit2 — so this times the whole gate → exit2 leg).
+            # The gate connects to the transit servers, on the transit port (which they
+            # forward to the pool — so this times the whole gate → exit leg).
             port = _chain_tcp_port(r)
             if r.chain_problem or not port or not chain_served_by(r, gate):
                 continue
@@ -814,8 +814,8 @@ def hints(db: Session, route: Route, proto: str, entry: Node, vitals: dict[int, 
         out.append(f"на том же входе в норме {', '.join(others_ok)} — медленно только этот протокол: "
                    "похоже на фильтрацию протокола (ТСПУ) или на сам сервис протокола")
     exits = sorted(route.pool.members, key=lambda m: (m.priority, m.id)) if route.pool else []
-    # What the gate connects to: the pool's exits, or a chain's exit1 servers (which
-    # connect on to exit2).
+    # What the gate connects to: the pool's exits, or the transit servers (which
+    # connect on to the pool's exits).
     mids = list(route.active_transits) if route.chain else []
     first_hop = mids if route.chain else exits
     for node in ([entry] if not route.is_direct else []) + mids + exits:
@@ -844,7 +844,7 @@ def hints(db: Session, route: Route, proto: str, entry: Node, vitals: dict[int, 
         if node.role == ROLE_GATE:
             legs, between = first_hop, "между гейтом и выходом"
         elif node in mids:
-            legs, between = exits, "между exit1 и exit2"
+            legs, between = exits, "между транзитом и выходом"
         else:
             legs, between = [], ""
         for x in legs:
@@ -902,11 +902,11 @@ def snapshot(db: Session, route: Route, entry: Node) -> str:
             x.id in want if want is not None else x.pool_id == route.pool_id)][:2]
         spec = " ".join(f"{re.sub(r'[^\w.-]', '_', x.name)},{h},{p}" for x, h, p in tg)
         nodes.append((entry, _SNAP_GATE.replace("__TARGETS__", spec)))
-    ex2 = route.exit2 if route.chain else None
+    targets = sorted(route.pool.members, key=lambda m: (m.priority, m.id))[:2] if route.chain else []
     for t in mids:
-        # exit1: the path on to exit2 (on its server port).
+        # transit server: the path on to the pool's exits (on their server port).
         port = route.pool.vless_port if route.serves(PROTO_VLESS) else 443
-        spec = f"{re.sub(r'[^\w.-]', '_', ex2.name)},{ex2.public_host},{port}" if ex2 else ""
+        spec = " ".join(f"{re.sub(r'[^\w.-]', '_', x.name)},{x.public_host},{port}" for x in targets if x.id != t.id)
         nodes.append((t, _SNAP_GATE.replace("__TARGETS__", spec)))
     for x in sorted(route.pool.members, key=lambda m: (m.priority, m.id))[:2]:
         nodes.append((x, _SNAP_EXIT.replace("__SRC__", SOURCE_HOST)))

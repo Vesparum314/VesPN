@@ -4,7 +4,8 @@ alert muting.
 
 The fleet: gate pool «old» (old-cloud-gate, gate-ruvds) and «rucloud» (rc-1, rc-2);
 admin-route = old → {exit-bit, exit-kz}; vless-test = rucloud → {exit-aeza};
-chain Claude-1 = old → exit1 exit-dk → exit2 exit-claude; exit-pl is a spare server.
+Claude-1 = old → transit pool «transit-dk» (exit-dk) → pool «Claude-1» (exit-claude); exit-pl
+is a spare server.
 Who sees whom is below (`SEES`); exit-kz is dead.
 
 Run: tests/run.sh ui"""
@@ -58,11 +59,15 @@ db.add_all([ra, rt])
 db.flush()
 for r in (ra, rt):
     db.add(M.RouteProto(route_id=r.id, protocol="vless", client_port=443))
-p_claude = C.exit2_pool(db, "Claude-1", claude, 17781, 17782)
-rc = M.Route(name="Claude-1", pool_id=p_claude.id, gate_pool_id=gp_old.id, chain=True)
+p_claude = P.create_pool(db, "Claude-1", vless_port=17781, awg_port=17782)
+claude.pool_id = p_claude.id
+tpool = M.TransitPool(name="transit-dk")
+db.add(tpool)
+db.flush()
+dk.transit_pool_id = tpool.id
+rc = M.Route(name="Claude-1", pool_id=p_claude.id, gate_pool_id=gp_old.id, transit_pool_id=tpool.id)
 db.add(rc)
 db.flush()
-C.set_transits(db, rc, [dk.id])
 rc.protos.append(M.RouteProto(protocol="vless", enabled=True))
 db.flush()
 db.refresh(rc)
@@ -102,7 +107,7 @@ SEES = {
     "gate-ruvds": {"exit-aeza", "exit-pl"},
     "rc-1": {"exit-bit", "exit-pl", "exit-dk"},
     "rc-2": {"exit-bit", "exit-pl", "exit-dk"},
-    "exit-dk": {"exit-claude"},  # exit1 → exit2
+    "exit-dk": {"exit-claude"},  # transit → its exit
 }
 by_ip = {n.public_host: n.name for n in db.query(M.Node)}
 
@@ -128,9 +133,9 @@ def view(g, pool_name=None):
     """The relay's live state: the first member of the group the gate sees."""
     s = dbm.SessionLocal()
     try:
-        if pool_name and pool_name.endswith("/exit1"):
-            r = s.query(M.Route).filter_by(name=pool_name[:-6]).one()
-            members = r.active_transits
+        tp = s.query(M.TransitPool).filter_by(name=(pool_name or "").split("/")[0]).first()
+        if tp is not None:
+            members = tp.nodes
         else:
             members = s.query(M.ExitPool).filter_by(name=pool_name).one().members
         live = [m.public_host for m in members if m.name in SEES.get(g.name, set())]
@@ -148,8 +153,8 @@ snap = monitor.run_checks(db)
 m = snap["matrix"]
 cols = {c["name"]: c for c in m["exits"]}
 check([c["name"] for c in m["exits"]] == ["exit-bit", "exit-kz", "exit-aeza", "exit-dk", "exit-pl"],
-      f"matrix columns: route exits by pool, then exit1, then spare; no exit2 ({list(cols)})")
-check(cols["exit-dk"]["kind"] == "exit1" and cols["exit-dk"]["label"] == "цепочка"
+      f"matrix columns: route exits by pool, then transit, then spare; nothing behind a transit ({list(cols)})")
+check(cols["exit-dk"]["kind"] == "transit" and cols["exit-dk"]["label"] == "транзит"
       and cols["exit-pl"]["label"] == "SSH" and cols["exit-bit"]["label"] == "VLESS",
       "each column probed on its own traffic port (VLESS / chain port / SSH)")
 cell = lambda g, e: m["cells"][str(g.id)][str(cols[e]["id"])]  # noqa: E731
@@ -157,8 +162,8 @@ check(cell(g2, "exit-bit") == [False, True] and cell(g2, "exit-pl") == [True, Fa
       and cell(g3, "exit-aeza") == [False, True], "cells: [sees, the route goes through it]")
 check(not cols["exit-kz"]["alive"] and cols["exit-aeza"]["alive"] and cols["exit-pl"]["seen"] == 4,
       "an exit nobody sees is dead; one seen by any gate is alive")
-check([(t["route"], t["exit1"], t["exit2"], t["ok"]) for t in m["tails"]] == [("Claude-1", ["exit-dk"], "exit-claude", True)],
-      f"chain tail exit1 → exit2 ({m['tails']})")
+check([(t["route"], t["transit"]) for t in m["tails"]] == [("Claude-1", "exit-dk")],
+      f"transit → exit tail per transit server ({m['tails']})")
 
 D = {d["key"]: d for d in snap["diagnoses"]}
 dt = D[f"route:{rt.id}"]
@@ -179,8 +184,8 @@ pin = dc["actions"][0]
 check(dc["sev"] == "warn" and dc["chain"] and pin["post"] == f"/admin/routes/{rc.id}/chain"
       and pin["fields"] == {"pinned": "1", "pin_gate_id": g1.id, "pin_transit_id": dk.id},
       f"chain on 1 gate of 2: offers pinning to the working gate ({pin})")
-check(any(a.get("fields") == {"node_id": pl.id} and a["post"] == f"/admin/routes/{rc.id}/transits" for a in dc["actions"]),
-      "…and an exit1 that gate-ruvds sees")
+check(any(a.get("fields") == {"transit_pool_id": tpool.id} and a["post"] == f"/admin/nodes/{pl.id}/transit_pool"
+          for a in dc["actions"]), "…and a server gate-ruvds sees, for its transit pool")
 dk_card = D[f"node:{kz.id}"]
 check(dk_card["kind"] == "server" and "Клиенты не страдают: admin-route" in dk_card["text"],
       f"exit-kz: a card of its own, clients still served by the other exit ({dk_card['text']})")
@@ -210,7 +215,7 @@ check("Что сломано и почему" in text and "🔕 exit-kz" in text
 # --- consequences ----------------------------------------------------------
 imp = impact.routes_impact(db, {rt.id})
 rows = {r["user"]: r for r in imp["rows"]}
-check(imp["stranded"] == ["olga", "petr"] and rows["olga"]["outcome"].startswith("без VPN")
+check(imp["stranded"] == ["olga", "petr"] and imp["no_alt"] == ["olga", "petr"] and rows["olga"]["outcome"].startswith("без VPN")
       and "«laptop»" in rows["ivan"]["outcome"] and "admin-route" in rows["ivan"]["outcome"],
       f"delete vless-test: who is stranded, whose single link dies ({[r['outcome'] for r in imp['rows']]})")
 check([r["user"] for r in imp["rows"]][:2] == ["olga", "petr"], "stranded people listed first")
@@ -219,9 +224,9 @@ ni = impact.node_impact(db, bit, "unpool", alive)
 check([r.name for r in ni["down"]] == ["admin-route"] and ni["impact"]["lost"] == 0 and ni["impact"]["subs"] == 1,
       "unpool exit-bit: the other exit of the pool is dead → admin-route goes down")
 ni = impact.node_impact(db, dk, "delete", alive)
-check([r.name for r in ni["down"]] == ["Claude-1"], "delete the only exit1 → the chain goes down")
+check([r.name for r in ni["down"]] == ["Claude-1"], "delete the only transit server → the route goes down")
 ni = impact.node_impact(db, dk, "unpool", alive)
-check(not ni["down"], "an exit1 outside pools: «unpool» changes nothing")
+check(not ni["down"], "a transit server outside exit pools: «unpool» changes nothing")
 ni = impact.node_impact(db, g2, "unpool", alive)
 check(not ni["down"] and {r.name for r, _ in ni["weak"]} == {"admin-route", "Claude-1"},
       "a gate leaving a 2-gate pool: routes weaker, not down")
@@ -342,7 +347,7 @@ try:
     scenarios.run_move(db, db.get(M.Node, aeza.id), p_test.id)
     check(False, "a server no gate sees must stop the move")
 except RuntimeError as e:
-    check("ни один гейт не видит сервер" in str(e), f"move stops when the new gates can't reach it ({e})")
+    check("ни один сервер перед пулом не видит его" in str(e), f"move stops when the new gates can't reach it ({e})")
 
 # --- speed thresholds ------------------------------------------------------
 from datetime import timedelta  # noqa: E402
@@ -440,11 +445,29 @@ with TestClient(app, base_url="https://testserver") as c:
     j = c.get("/admin/ops").json()
     check(j["history"][0]["state"] == "stopped" and j["history"][0]["retry"], "ops: history with retry")
     r = c.get(f"/admin/scenarios?node={dk.id}&pool={p_admin.id}&check=1")
-    check(r.status_code == 200 and "Проверка и план" in r.text and "Останется exit1 цепочек" in r.text,
+    check(r.status_code == 200 and "Проверка и план" in r.text and "Останется сервером транзита" in r.text,
           "scenario page: checks and plan")
     r = c.post(f"/admin/nodes/{kz.id}/move", data={"dir": "up"}, follow_redirects=False)
     db.expire_all()
     check(r.status_code == 303 and db.get(M.Node, kz.id).priority < db.get(M.Node, bit.id).priority, "▲ moves exit-kz to main")
+    # rename
+    def ren(kind, id_, name):
+        return c.post("/admin/rename", data={"kind": kind, "id": id_, "name": name, "back": "/admin/park"},
+                      follow_redirects=False)
+    ren("node", bit.id, "  exit-bit   new ")
+    ren("node", g1.id, "gate-ruvds")  # taken
+    ren("gatepool", gp_old.id, "")    # empty
+    rc_pool = db.get(M.Route, rc.id).pool_id
+    ren("route", rc.id, "Claude-2")
+    ren("group", grp_all.id, "все")
+    db.expire_all()
+    check(db.get(M.Node, bit.id).name == "exit-bit new" and db.get(M.Node, g1.id).name == "old-cloud-gate"
+          and db.get(M.GatePool, gp_old.id).name == "old", "rename a server; a taken or empty name is refused")
+    check(db.get(M.Route, rc.id).name == "Claude-2" and db.get(M.ExitPool, rc_pool).name == "Claude-2"
+          and db.get(M.Group, grp_all.id).name == "все", "rename a route — its own pool follows; a group")
+    r = c.get("/admin/park")
+    check('data-rename="route:' in r.text and 'data-rename="exitpool:' in r.text and 'data-rename="node:' in r.text,
+          "park: rename buttons")
     for path in ("/admin/monitor", "/admin/speed"):
         r = c.get(path)
         check(r.status_code == 200, f"{path} renders")

@@ -90,7 +90,7 @@ def transit_message(info: dict) -> str:
 
 
 def start_transit_jobs(request: Request, db: Session, nodes: list[Node]) -> None:
-    """(Re)install or remove the chain transit on exit1 servers — in the background,
+    """(Re)install or remove the transit on transit servers — in the background,
     one job per server, like the relay on gates."""
     def _do(db: Session, node: Node) -> str:
         return transit_message(pool_ops.provision_transit(db, node))

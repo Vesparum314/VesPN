@@ -5,7 +5,7 @@
     <div class="tile"><div class="v">{{ imp.devices }}</div><div class="l">устройств у {{ imp.users }} польз.</div></div>
     <div class="tile ok"><div class="v">{{ imp.subs }}</div><div class="l">подписок — приложение переключится на другой маршрут само</div></div>
     <div class="tile {{ 'bad' if imp.lost }}"><div class="v">{{ imp.lost }}</div><div class="l">устройств перестанут работать</div></div>
-    <div class="tile {{ 'bad' if imp.stranded }}"><div class="v">{{ imp.stranded|length }}</div><div class="l">польз. останутся без VPN совсем</div></div>
+    <div class="tile {{ 'bad' if imp.stranded }}"><div class="v">{{ imp.stranded|length }}</div><div class="l">польз. останутся без связи совсем</div></div>
   </div>
   {% if stranded %}
   <div class="callout"><span><b>{{ stranded|map(attribute='username')|join(', ') }}</b> — других маршрутов у {{ 'него' if stranded|length == 1 else 'них' }} нет.</span>
@@ -44,7 +44,7 @@
     <ul style="margin:8px 0 0 18px;color:var(--fg-soft);font-size:13.5px;line-height:1.7">
       <li>удалит маршрут; пул выходов «{{ route.pool.name if route.pool else '—' }}» и его серверы останутся — их можно отдать другому маршруту;</li>
       <li>устройства маршрута останутся без своего маршрута: подписки — на других маршрутах владельца, одиночные конфиги перестанут работать;</li>
-      {% if route.chain %}<li>снимет транзит цепочки на exit1 ({{ transits|map(attribute='name')|join(', ') or '—' }}) и пересоберёт релей на гейтах;</li>{% endif %}
+      {% if route.chain %}<li>снимет пересылку маршрута с серверов транзита ({{ transits|map(attribute='name')|join(', ') or '—' }}) и пересоберёт релей на гейтах;</li>{% endif %}
     </ul>
   </details>
 </div>
@@ -57,7 +57,7 @@
 
 {% else %}
 {% set gate = node.role == 'gate' %}
-<div class="dlg-h"><h2>{% if action == 'delete' %}Удалить сервер «{{ node.name }}»?{% else %}Убрать «{{ node.name }}» из пула «{{ pool_name or '—' }}»?{% endif %}</h2></div>
+<div class="dlg-h"><h2>{% if action == 'delete' %}Удалить сервер «{{ node.name }}»?{% elif action == 'untransit' %}Убрать «{{ node.name }}» из пула транзита «{{ pool_name or '—' }}»?{% else %}Убрать «{{ node.name }}» из пула «{{ pool_name or '—' }}»?{% endif %}</h2></div>
 <div class="dlg-b">
   {% if ni.down %}
   <div class="callout"><span><b>Перестанут работать: {{ ni.down|map(attribute='name')|join(', ') }}</b>
@@ -75,7 +75,7 @@
   {% if ni.bytes %}<div class="c-mut" style="font-size:13px">Через сервер сегодня прошло {{ hb(ni.bytes) }} трафика клиентов.</div>{% endif %}
   {% if action == 'delete' %}
   <div class="c-mut" style="font-size:13px">
-    {% if chains.via or chains.exit2 %}Цепочки: {{ (chains.via + chains.exit2)|map(attribute='name')|unique|join(', ') }} — сервер уйдёт из них, гейты и оставшиеся exit1 пересоберутся. {% endif %}
+    {% if chains.via %}Через него как сервер транзита идут: {{ chains.via|map(attribute='name')|join(', ') }} — гейты пересоберут релей на остальные серверы транзита. {% endif %}
     Сам сервер панель не трогает: сервисы на нём останутся — снимите их руками или удалите машину.
   </div>
   {% endif %}
@@ -86,6 +86,8 @@
 </div>
 {% if action == 'delete' %}
 <form method="post" action="/admin/nodes/{{ node.id }}/delete" class="dlg-f"{% if ni.down %} data-confirm-name="{{ node.name }}"{% endif %}>
+{% elif action == 'untransit' %}
+<form method="post" action="/admin/nodes/{{ node.id }}/transit_pool" class="dlg-f"{% if ni.down %} data-confirm-name="{{ node.name }}"{% endif %}><input type="hidden" name="transit_pool_id" value="">
 {% elif gate %}
 <form method="post" action="/admin/nodes/{{ node.id }}/gate_pool" class="dlg-f"{% if ni.down %} data-confirm-name="{{ node.name }}"{% endif %}><input type="hidden" name="gate_pool_id" value="">
 {% else %}

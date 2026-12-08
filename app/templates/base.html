@@ -67,6 +67,24 @@
     if(b) b.addEventListener("click",function(){i=(i+1)%order.length;apply();});
   })();
   </script>
+  {% if user is defined and user and user.is_staff %}
+  <script>
+  // «Переименовать» (data-rename="<kind>:<id>", data-name): ask for the new name, post it.
+  document.addEventListener('click', function(e){
+    var b = e.target.closest('[data-rename]');
+    if (!b) return;
+    e.preventDefault(); e.stopPropagation();
+    var old = b.getAttribute('data-name') || '', name = prompt(b.getAttribute('data-prompt') || ('Новое имя для «' + old + '»'), old);
+    if (name === null || (!name.trim() && !b.hasAttribute('data-prompt')) || name.trim() === old) return;
+    var p = b.getAttribute('data-rename').split(':'), f = document.createElement('form');
+    f.method = 'post'; f.action = '/admin/rename';
+    [['kind', p[0]], ['id', p[1]], ['name', name.trim()], ['back', location.pathname]].forEach(function(kv){
+      var i = document.createElement('input'); i.type = 'hidden'; i.name = kv[0]; i.value = kv[1]; f.appendChild(i);
+    });
+    document.body.appendChild(f); f.submit();
+  }, true);
+  </script>
+  {% endif %}
   {% block scripts %}{% endblock %}
 </body>
 </html>

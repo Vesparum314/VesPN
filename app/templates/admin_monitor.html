@@ -12,7 +12,7 @@
 {% if not snap %}
   <div class="flash flash-info">Проверок ещё не было — нажмите «Проверить сейчас».</div>
 {% else %}
-  <div class="sub" style="margin-bottom:12px">Последняя проверка: <span class="mono">{{ snap.at }}</span> UTC</div>
+  <div class="sub" style="margin-bottom:12px">Последняя проверка: <span class="mono">{{ snap.at|ago }}</span></div>
 
   {% macro act(a, first) %}{% if a.post %}<form method="post" action="{{ a.post }}">{% for k, v in (a.fields or {}).items() %}<input type="hidden" name="{{ k }}" value="{{ v }}">{% endfor %}<button class="btn {{ 'btn-primary' if first else 'btn-ghost' }} btn-xs">{{ a.label }}</button></form>{% else %}<a class="btn {{ 'btn-primary' if first else 'btn-ghost' }} btn-xs" href="{{ a.href }}">{{ a.label }}</a>{% endif %}{% endmacro %}
   {% set diags = snap.diagnoses or [] %}
@@ -31,7 +31,7 @@
         {% if im and im.devices is defined %}
           <div class="imp">{% if im.lost %}Без связи: <b class="c-bad">{{ im.lost }} устр. у {{ im.users }} польз.</b>{% else %}Устройств на маршруте: {{ im.devices }}{% endif %}
             {% if im.subs %} · подписок переключится сами: {{ im.subs }}{% endif %}
-            {% if im.stranded %} · <b class="c-bad">без VPN совсем: {{ im.stranded }}</b>{% endif %}</div>
+            {% if im.stranded %} · <b class="c-bad">без связи совсем: {{ im.stranded }}</b>{% endif %}</div>
         {% elif im and im.links %}
           <div class="imp">Одиночных конфигов на маршруте: <b class="c-warn">{{ im.links }}</b> — с неработающим входом они не подключатся</div>
         {% endif %}

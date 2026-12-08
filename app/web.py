@@ -114,6 +114,8 @@ def _since(iso) -> str:
 
 
 templates.env.filters["since"] = _since
+# '… → '08.12 14:20 МСК · 17 мин назад'
+templates.env.filters["ago"] = lambda iso: (lambda s: s[2:].replace(" · ", " МСК · ", 1) + " назад" if s else "")(_since(iso))
 
 
 # --- flash helpers ------------------------------------------------------

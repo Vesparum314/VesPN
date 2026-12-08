@@ -1,4 +1,4 @@
-"""Admin: gate pools and exit pools."""
+"""Admin: gate pools, transit pools and exit pools."""
 
 from __future__ import annotations
 
@@ -10,8 +10,8 @@ from starlette.status import HTTP_303_SEE_OTHER
 from ..db import get_db
 from ..web import flash, log, require_staff
 from .. import pool as pool_ops
-from ..models import VLESS_TCP, VLESS_XHTTP, ROLE_GATE, ExitPool, GatePool, Node
-from .common import start_relay_jobs
+from ..models import VLESS_TCP, VLESS_XHTTP, ROLE_EXIT, ROLE_GATE, ExitPool, GatePool, Node, Route, TransitPool
+from .common import start_relay_jobs, start_transit_jobs
 
 router = APIRouter()
 
@@ -199,4 +199,99 @@ def admin_delete_pool(request: Request, pool_id: int, db: Session = Depends(get_
         db.delete(pool)
         db.commit()
         flash(request, "Пул удалён", "success")
+    return RedirectResponse("/admin/park", status_code=HTTP_303_SEE_OTHER)
+
+
+# --- transit pools (gate pool → transit pool → server pool) ---------------------
+def _after_transit_change(request: Request, db: Session, tp: TransitPool | None, nodes: list[Node]) -> None:
+    """Membership or order of a transit pool changed: the servers involved get their
+    transit (or lose it), the gates of its routes rebuild their relay."""
+    if nodes:
+        start_transit_jobs(request, db, nodes)
+    gps: dict[int, Route] = {}
+    for r in (tp.routes if tp is not None else []):
+        if r.gate_pool_id and r.pool_gates and not pool_ops.gate_pool_problem(db, r.gate_pool_id):
+            gps.setdefault(r.gate_pool_id, r)
+    for r in gps.values():
+        start_relay_jobs(request, db, r.pool_gates, r.gate_pool.name)
+
+
+@router.post("/admin/transitpools")
+def admin_add_transit_pool(request: Request, name: str = Form(...), db: Session = Depends(get_db)):
+    if not require_staff(request, db):
+        return RedirectResponse("/", status_code=HTTP_303_SEE_OTHER)
+    name = " ".join(name.split())
+    if not name:
+        flash(request, "Укажите имя пула транзита", "error")
+    elif db.query(TransitPool).filter_by(name=name).first():
+        flash(request, "Пул транзита с таким именем уже есть", "error")
+    else:
+        db.add(TransitPool(name=name))
+        db.commit()
+        flash(request, f"Пул транзита «{name}» создан — добавьте в него серверы и выберите его в маршруте", "success")
+    return RedirectResponse("/admin/park", status_code=HTTP_303_SEE_OTHER)
+
+
+@router.post("/admin/nodes/{node_id}/transit_pool")
+def admin_set_transit_pool(
+    request: Request, node_id: int, transit_pool_id: str = Form(""), db: Session = Depends(get_db)
+):
+    """Put an exit server into a transit pool (or take it out). Its own server pool,
+    if any, is untouched — the transit is a second role on its own ports."""
+    if not require_staff(request, db):
+        return RedirectResponse("/", status_code=HTTP_303_SEE_OTHER)
+    node = db.get(Node, node_id)
+    if node is None or node.role != ROLE_EXIT:
+        flash(request, "В пул транзита — только серверы-выходы", "error")
+        return RedirectResponse("/admin/park", status_code=HTTP_303_SEE_OTHER)
+    tp = db.get(TransitPool, int(transit_pool_id)) if transit_pool_id.strip().isdigit() else None
+    old = db.get(TransitPool, node.transit_pool_id) if node.transit_pool_id else None
+    if (tp.id if tp else None) == node.transit_pool_id:
+        return RedirectResponse("/admin/park", status_code=HTTP_303_SEE_OTHER)
+    if tp is not None:
+        node.transit_priority = max([n.transit_priority for n in tp.members] or [0]) + 10
+    node.transit_pool_id = tp.id if tp else None
+    # a route pinned to this server through its old pool loses the pin
+    for r in db.query(Route).filter(Route.pin_transit_id == node.id):
+        r.chain_pinned, r.pin_transit_id = False, None
+    db.commit()
+    flash(request, f"«{node.name}» → пул транзита «{tp.name}»" if tp else f"«{node.name}» убран из пула транзита",
+          "success")
+    for pool in (old, tp):
+        if pool is not None:
+            db.refresh(pool)
+    _after_transit_change(request, db, old, [])
+    _after_transit_change(request, db, tp, [node])
+    return RedirectResponse("/admin/park", status_code=HTTP_303_SEE_OTHER)
+
+
+@router.post("/admin/transitpools/{tp_id}/relay")
+def admin_transit_pool_relay(request: Request, tp_id: int, db: Session = Depends(get_db)):
+    """«Поднять транзит» on every member of the pool."""
+    if not require_staff(request, db):
+        return RedirectResponse("/", status_code=HTTP_303_SEE_OTHER)
+    tp = db.get(TransitPool, tp_id)
+    if tp is not None and tp.members:
+        start_transit_jobs(request, db, tp.nodes)
+    return RedirectResponse("/admin/park", status_code=HTTP_303_SEE_OTHER)
+
+
+@router.post("/admin/transitpools/{tp_id}/delete")
+def admin_delete_transit_pool(request: Request, tp_id: int, db: Session = Depends(get_db)):
+    if not require_staff(request, db):
+        return RedirectResponse("/", status_code=HTTP_303_SEE_OTHER)
+    tp = db.get(TransitPool, tp_id)
+    if tp is None:
+        return RedirectResponse("/admin/park", status_code=HTTP_303_SEE_OTHER)
+    if tp.routes:
+        flash(request, f"Пул транзита «{tp.name}» используют маршруты: {', '.join(r.name for r in tp.routes)}", "error")
+        return RedirectResponse("/admin/park", status_code=HTTP_303_SEE_OTHER)
+    members = list(tp.members)
+    for n in members:
+        n.transit_pool_id = None
+    db.delete(tp)
+    db.commit()
+    flash(request, f"Пул транзита «{tp.name}» удалён", "success")
+    if members:
+        start_transit_jobs(request, db, members)  # their transit goes
     return RedirectResponse("/admin/park", status_code=HTTP_303_SEE_OTHER)

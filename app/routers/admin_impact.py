@@ -51,7 +51,7 @@ def impact_route(request: Request, route_id: int, db: Session = Depends(get_db))
     working = _working(db)
     imp = impact_ops.routes_impact(db, {r.id}, working)
     st = monitor.route_states(monitor.get_state(db)).get(r.id)
-    stranded = db.query(User).filter(User.username.in_(imp["stranded"])).all() if imp["stranded"] else []
+    stranded = db.query(User).filter(User.username.in_(imp["no_alt"])).all() if imp["no_alt"] else []
     return _frag(request, mode="route", route=r, imp=imp, state=st,
                   stranded=stranded, groups=_groups_for(db, {r.id}),
                   transits=list(r.transits) if r.chain else [], hb=impact_ops.human_bytes)
@@ -64,13 +64,18 @@ def impact_node(request: Request, node_id: int, action: str = "delete", db: Sess
     n = db.get(Node, node_id)
     if n is None:
         return HTMLResponse("<p>Сервер не найден</p>", status_code=404)
-    action = "unpool" if action == "unpool" else "delete"
+    action = action if action in ("unpool", "untransit") else "delete"
     ni = impact_ops.node_impact(db, n, action, monitor.alive_ids(monitor.get_state(db)))
     ids = {r.id for r in ni["down"]}
-    stranded = db.query(User).filter(User.username.in_(ni["impact"]["stranded"])).all() \
-        if ni["impact"]["stranded"] else []
-    chains = chain_ops.chains_touching(db, n) if action == "delete" else {"via": [], "exit2": []}
+    stranded = db.query(User).filter(User.username.in_(ni["impact"]["no_alt"])).all() \
+        if ni["impact"]["no_alt"] else []
+    chains = chain_ops.chains_touching(db, n) if action == "delete" else {"via": [], "exits": []}
     pool_name = None
+    if action == "untransit" and n.transit_pool_id:
+        from ..models import TransitPool
+
+        tpool = db.get(TransitPool, n.transit_pool_id)
+        pool_name = tpool.name if tpool else None
     if action == "unpool":
         if n.role == ROLE_GATE and n.gate_pool_id:
             from ..models import GatePool

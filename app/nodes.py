@@ -65,12 +65,12 @@ def _creds(node: Node) -> NodeCredentials:
 
 
 def _chain_routes_via(sess: Session, node: Node) -> list[Route]:
-    """Chain routes behind a gate pool that use `node` as an exit1."""
+    """Routes behind a gate pool that `node` forwards as a transit server."""
     return [r for r in chain.routes_via(sess, node) if r.gate_pool_id is not None]
 
 
 def _chain_routes_to(sess: Session, node: Node) -> list[Route]:
-    """Chain routes behind a gate pool whose exit2 pool `node` is in."""
+    """Routes behind a gate pool and a transit pool whose server pool `node` is in."""
     return [r for r in chain.chain_routes_to(sess, node.pool_id) if r.gate_pool_id is not None]
 
 
@@ -81,14 +81,14 @@ def _pinned_first(nodes: list[Node], pin_id: int | None) -> list[Node]:
 def _gate_candidates_for(node: Node) -> list[Node]:
     """Gates the panel may jump through to reach an exit, in the order to try them:
     the gates of every gate pool fronting the exit's pool (routes by id, gates by
-    priority), then those of the chains the exit is an exit1 of. RU DPI drops the
+    priority), then those of the routes it forwards as a transit server. RU DPI drops the
     direct Hub→exit handshake for flagged ranges, but a gate reaches the exit, so
     management SSH is tunnelled through a gate (it only forwards ciphertext, never
     authenticates to the exit). Any gate of those pools will do — so losing one
     gate never cuts the panel off.
 
     Empty for gates, exits no gated route uses, and pools served only by direct
-    routes. (A chain's exit2 is reached through a gate AND an exit1: _mgmt_paths.)"""
+    routes. (A server behind a transit pool: through a gate AND a transit server, _mgmt_paths.)"""
     try:
         if node.role != ROLE_EXIT:
             return []
@@ -127,10 +127,11 @@ def _gate_candidates_for(node: Node) -> list[Node]:
 
 
 def _mgmt_paths(node: Node) -> list[list[Node]]:
-    """The hops to reach `node` through, in the order to try them. A chain's exit2:
-    gate → exit1 (every gate of the chain's gate pool × every exit1, the pinned ones
-    first) — the gate reaches the exit1s, an exit1 reaches exit2, and no link from
-    the Hub or a gate to exit2 is ever opened. Any other exit: one gate."""
+    """The hops to reach `node` through, in the order to try them. A server behind a
+    transit pool: gate → transit server (every gate of the route's gate pool × every
+    transit server, the pinned ones
+    first) — the gate reaches the transit servers, they reach the server, and no link from
+    the Hub or a gate to that server is ever opened. Any other exit: one gate."""
     try:
         sess = object_session(node)
         if sess is None or node.role != ROLE_EXIT:
@@ -178,7 +179,7 @@ def _exit_needs_gate(node: Node) -> bool:
     direct Hub→exit connection on its own, so no such link exists for RU DPI to
     flag. The exception is a pool that only DIRECT routes use — its clients already
     reach the servers directly, so there's nothing to hide and no gate to use.
-    An exit1 of a gated chain counts as fronted by that chain's gates, pooled or
+    A transit server of a gated route counts as fronted by that route's gates, pooled or
     not. (Gates and exits no route uses have no gate fronting them.)"""
     if node.role != ROLE_EXIT:
         return False
@@ -228,7 +229,7 @@ def _connect_via_paths(node: Node) -> SSHNode:
                     break
             log.warning("via %s to %s failed: %s", via, node.name, e)
             errors.append(f"{via}: {e}")
-    what = "ни по одному пути гейт → exit1" if is_exit2 else "ни через один гейт"
+    what = "ни по одному пути гейт → транзит" if is_exit2 else "ни через один гейт"
     raise NodeOpError(f"выход «{node.name}» недоступен {what} ({'; '.join(errors)})")
 
 
@@ -238,8 +239,8 @@ _connect_via_gates = _connect_via_paths  # the old name
 @contextmanager
 def connect(node: Node, allow_direct: bool = False):
     """SSH to a node. A pooled exit is reached ONLY through a gate (ProxyJump),
-    trying the gates of its gate pools in turn; a chain's exit2 through a gate and
-    then an exit1. There is no automatic direct fallback, so the panel never opens
+    trying the gates of its gate pools in turn; a server behind a transit pool through a gate and
+    then a transit server. There is no automatic direct fallback, so the panel never opens
     a Hub→exit connection by itself — if no path can be established we raise
     (instead of hanging on DPI). The sole exception is `allow_direct=True`, an
     explicit admin override (the «connect directly» button) that bypasses the gate
@@ -344,3 +345,53 @@ def provision_node(db: Session, node: Node) -> dict:
         node.awg_endpoint_host = node.public_host
     db.commit()
     return {**info, "awg_port": awg_port, "awg": awg_info}
+
+
+# --- where a server goes out to the internet ------------------------------------
+EGRESS_URL = "https://www.cloudflare.com/cdn-cgi/trace"
+EGRESS_MAX_AGE_H = 24
+
+
+def read_egress(n) -> tuple[str, str]:
+    """(ip, country) the internet sees the server as — asked from the server itself
+    (Cloudflare's trace: `ip=…`, `loc=XX`). ('', '') if it couldn't tell."""
+    try:
+        _rc, out, _ = n.run(f"curl -s --max-time 8 {EGRESS_URL} 2>/dev/null || "
+                            f"wget -qO- -T 8 {EGRESS_URL} 2>/dev/null", timeout=25)
+    except Exception:
+        return "", ""
+    kv = dict(line.split("=", 1) for line in (out or "").splitlines() if "=" in line)
+    ip, loc = kv.get("ip", "").strip(), kv.get("loc", "").strip().upper()
+    if not re.fullmatch(r"[0-9a-fA-F:.]{3,64}", ip):
+        ip = ""
+    if not re.fullmatch(r"[A-Z]{2}", loc) or loc in ("XX", "T1"):
+        loc = ""
+    return ip, loc
+
+
+def note_egress(db: Session, node: Node, n) -> None:
+    """Read and store the server's egress through an open session `n` (a country
+    set by hand stays). Never raises."""
+    from datetime import datetime, timezone
+
+    try:
+        ip, loc = read_egress(n)
+        if ip:
+            node.egress_ip = ip
+        if loc and not node.egress_manual:
+            node.egress_country = loc
+        node.egress_checked_at = datetime.now(timezone.utc)
+        db.commit()
+    except Exception:
+        db.rollback()
+
+
+def egress_due(node: Node) -> bool:
+    from datetime import datetime, timedelta, timezone
+
+    t = node.egress_checked_at
+    if t is None:
+        return True
+    if t.tzinfo is None:
+        t = t.replace(tzinfo=timezone.utc)
+    return datetime.now(timezone.utc) - t > timedelta(hours=EGRESS_MAX_AGE_H)

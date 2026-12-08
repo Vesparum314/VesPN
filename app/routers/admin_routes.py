@@ -1,4 +1,4 @@
-"""Admin: routes — entry, pools, protocols, «Применить», chains, NaiveProxy certs."""
+"""Admin: routes — entry, pools, protocols, «Применить», through a transit pool, NaiveProxy certs."""
 
 from __future__ import annotations
 
@@ -14,9 +14,9 @@ from .. import chain as chain_ops
 from .. import dns as dns_ops
 from .. import pool as pool_ops
 from ..models import (
-    ALL_PROTOCOLS, DEFAULT_CLIENT_PORT, PROTO_NAIVE, PROTOCOL_LABELS, ROLE_EXIT, ROLE_GATE,
+    ALL_PROTOCOLS, DEFAULT_CLIENT_PORT, PROTO_NAIVE, PROTOCOL_LABELS, ROLE_GATE,
     Device, DnsProvider, ExitPool, GatePool, Group, NaiveCert, Node, Route, RouteProto,
-    RouteTransit, SYNC_PENDING,
+    TransitPool,
 )
 from .common import (
     CERT_BUSY, CERT_ERR, CERT_LOCK, EntryError, gate_pool_of, resolve_entry, start_relay_jobs,
@@ -96,7 +96,7 @@ def admin_set_route_entry(
         try:
             gpid = resolve_entry(db, entry)
             if route.chain and gpid is None:
-                raise EntryError("Цепочка входит только через гейты — «напрямую» ей нельзя")
+                raise EntryError("Маршрут через транзит входит только через гейты — «напрямую» ему нельзя")
             route.gate_pool_id = gpid
         except EntryError as e:
             db.rollback()
@@ -108,7 +108,7 @@ def admin_set_route_entry(
                 if not route.gates:  # the pinned gate isn't in the new gate pool
                     route.chain_pinned = False
                     route.pin_gate_id = None
-                    note = " Закреплённый гейт не в новом пуле — закрепление цепочки снято."
+                    note = " Закреплённый гейт не в новом пуле — закрепление снято."
             db.commit()
             where = "напрямую" if route.is_direct else f"пул гейтов «{route.gate_pool.name}»"
             flash(request, f"Маршрут «{route.name}»: вход — {where}. Поднимите релей на гейтах.{note}", "success")
@@ -127,9 +127,7 @@ def admin_set_route_pool(
         return RedirectResponse("/", status_code=HTTP_303_SEE_OTHER)
     route = db.get(Route, route_id)
     pool = db.get(ExitPool, int(pool_id)) if pool_id.strip().isdigit() else None
-    if route and route.chain:
-        flash(request, "У цепочки пул выходов — это её exit2: меняйте exit2 в карточке маршрута", "error")
-    elif route and pool and pool.id != route.pool_id:
+    if route and pool and pool.id != route.pool_id:
         if pool.routes:
             flash(request, f"Пул выходов «{pool.name}» уже занят маршрутом «{pool.routes[0].name}»", "error")
         else:
@@ -223,11 +221,11 @@ def admin_delete_route(request: Request, route_id: int, announce: str = Form("")
         db.commit()
         flash(request, "Маршрут удалён (пулы и серверы остались)", "success")
         if transits:
-            # The chain's forward on its exit1 servers goes (their own services stay).
+            # The route's forward on its transit servers goes (their own services stay).
             start_transit_jobs(request, db, transits)
         gp = db.get(GatePool, gates[0].gate_pool_id) if gates and gates[0].gate_pool_id else None
         if gp is not None and gp.routes and not pool_ops.gate_pool_problem(db, gp.id):
-            start_relay_jobs(request, db, gp.gates, gp.name)  # the chain leaves their relay
+            start_relay_jobs(request, db, gp.gates, gp.name)  # the route leaves their relay
     return RedirectResponse("/admin/park", status_code=HTTP_303_SEE_OTHER)
 
 
@@ -427,7 +425,7 @@ def admin_route_apply(request: Request, route_id: int, db: Session = Depends(get
     pool = route.pool
     nrp = route.proto(PROTO_NAIVE)
     if route.chain and route.chain_problem:
-        flash(request, f"Цепочка «{route.name}» не собрана: {route.chain_problem}", "error")
+        flash(request, f"Путь «{route.name}» через транзит не собран: {route.chain_problem}", "error")
     elif pool is None or not pool.members:
         flash(request, f"В пуле выходов маршрута «{route.name}» нет серверов", "error")
     elif not route.protos:
@@ -454,8 +452,8 @@ def admin_route_apply(request: Request, route_id: int, db: Session = Depends(get
         if busy:
             flash(request, f"Уже идёт операция: {', '.join(busy)} — дождитесь завершения.", "error")
         if route.chain:
-            # exit1: the forward to exit2 on the chain's ports (independent of
-            # exit2's own rollout — it only needs its address).
+            # transit servers: the forward to the pool on the route's transit ports
+            # (independent of the exits' rollout — it only needs their addresses).
             start_transit_jobs(request, db, route.transits)
         if not route.is_direct:
             problem = pool_ops.gate_pool_problem(db, route.gate_pool_id)
@@ -467,65 +465,78 @@ def admin_route_apply(request: Request, route_id: int, db: Session = Depends(get
     return RedirectResponse("/admin/park", status_code=HTTP_303_SEE_OTHER)
 
 
-# --- admin: chain routes (gate → exit1 → exit2) ----------------------------
+# --- admin: routes through a transit pool (gate → transit → server pool) -------
+@router.post("/admin/routes/{route_id}/transit")
+def admin_route_transit(
+    request: Request, route_id: int, transit_pool_id: str = Form(""), db: Session = Depends(get_db)
+):
+    """Send the route through a transit pool, another one, or straight from the gates
+    to its server pool. Clients' configs don't change (they dial the gates); the
+    gates rebuild their relay, the transit servers involved get (or lose) the
+    forward. Through a transit the route gets transit ports (one per protocol)."""
+    if not require_staff(request, db):
+        return RedirectResponse("/", status_code=HTTP_303_SEE_OTHER)
+    route = db.get(Route, route_id)
+    if route is None:
+        return RedirectResponse("/admin/park", status_code=HTTP_303_SEE_OTHER)
+    tp = db.get(TransitPool, int(transit_pool_id)) if transit_pool_id.strip().isdigit() else None
+    if tp is not None and route.is_direct:
+        flash(request, "Через транзит маршрут идёт только от гейтов — сначала задайте ему пул гейтов", "error")
+        return RedirectResponse("/admin/park", status_code=HTTP_303_SEE_OTHER)
+    if (tp.id if tp else None) == route.transit_pool_id:
+        return RedirectResponse("/admin/park", status_code=HTTP_303_SEE_OTHER)
+    before = list(route.transits)
+    route.transit_pool_id = tp.id if tp else None
+    if tp is None or (route.chain_pinned and route.pin_transit_id not in {n.id for n in tp.members}):
+        route.chain_pinned, route.pin_transit_id = False, None
+    db.flush()
+    db.refresh(route)
+    if tp is not None:
+        chain_ops.assign_chain_ports(db, route)
+    db.commit()
+    db.refresh(route)
+    flash(request, (f"«{route.name}» идёт через пул транзита «{tp.name}» (порты {chain_ops.ports_note(route)})"
+                    if tp else f"«{route.name}» идёт от гейтов прямо на пул выходов"), "success")
+    affected = {n.id: n for n in before + list(route.transits)}
+    if affected:
+        start_transit_jobs(request, db, list(affected.values()))
+    if route.gate_pool and route.pool_gates and not pool_ops.gate_pool_problem(db, route.gate_pool_id):
+        start_relay_jobs(request, db, route.pool_gates, route.gate_pool.name)
+    return RedirectResponse("/admin/park", status_code=HTTP_303_SEE_OTHER)
+
+
 @router.post("/admin/routes/{route_id}/chain")
 def admin_route_chain(
-    request: Request, route_id: int, exit2_id: str = Form(""), pinned: bool = Form(False),
+    request: Request, route_id: int, pinned: bool = Form(False),
     pin_gate_id: str = Form(""), pin_transit_id: str = Form(""), db: Session = Depends(get_db),
 ):
-    """Chain settings: exit2 (another free server — the old one leaves the route's
-    pool and stays in the fleet) and pinning the whole chain to one gate and one
-    exit1. Pinning changes only where the gates send clients — «Применить» isn't
-    needed: the relay of the gate pool is rebuilt right away."""
+    """Pin a route through a transit to one gate and one transit server (or unpin).
+    Pinning changes only where the gates send clients — the relay of the gate pool
+    is rebuilt right away."""
     if not require_staff(request, db):
         return RedirectResponse("/", status_code=HTTP_303_SEE_OTHER)
     route = db.get(Route, route_id)
     if route is None or not route.chain:
         return RedirectResponse("/admin/park", status_code=HTTP_303_SEE_OTHER)
-    msgs: list[str] = []
-    exit2 = db.get(Node, int(exit2_id)) if exit2_id.strip().isdigit() else None
-    if exit2 is not None and exit2.pool_id != route.pool_id:
-        problem = chain_ops.check_exit2(db, exit2, route)
-        if not problem and exit2.id in {t.id for t in route.transits}:
-            problem = f"«{exit2.name}» — exit1 этой цепочки"
+    gid = int(pin_gate_id) if pin_gate_id.strip().isdigit() else None
+    tid = int(pin_transit_id) if pin_transit_id.strip().isdigit() else None
+    if not (bool(pinned) != bool(route.chain_pinned)
+            or (pinned and (gid != route.pin_gate_id or tid != route.pin_transit_id))):
+        flash(request, "Ничего не изменилось", "success")
+        return RedirectResponse("/admin/park", status_code=HTTP_303_SEE_OTHER)
+    if pinned:
+        problem = chain_ops.check_pin(route, gid, tid)
         if problem:
             flash(request, problem, "error")
             return RedirectResponse("/admin/park", status_code=HTTP_303_SEE_OTHER)
-        old = list(route.pool.members) if route.pool else []
-        for o in old:
-            o.pool_id = None  # stays in the fleet, «не в пуле»
-        old_pool = exit2.pool_id
-        exit2.pool_id = route.pool_id
-        exit2.sync_state = SYNC_PENDING
-        if old_pool is not None and old_pool != route.pool_id:
-            ep = db.get(ExitPool, old_pool)
-            if ep is not None and not ep.routes and not [m for m in ep.members if m.id != exit2.id]:
-                db.delete(ep)  # its own empty pool, nothing else in it
-        msgs.append(f"exit2 — «{exit2.name}»" + (f" (вместо {', '.join(o.name for o in old)})" if old else "")
-                    + "; нажмите «Применить» — он развернётся, exit1 переключатся на него")
-    gid = int(pin_gate_id) if pin_gate_id.strip().isdigit() else None
-    tid = int(pin_transit_id) if pin_transit_id.strip().isdigit() else None
-    pin_changed = (bool(pinned) != bool(route.chain_pinned)
-                   or (pinned and (gid != route.pin_gate_id or tid != route.pin_transit_id)))
-    if pin_changed:
-        if pinned:
-            problem = chain_ops.check_pin(route, gid, tid)
-            if problem:
-                db.rollback()
-                flash(request, problem, "error")
-                return RedirectResponse("/admin/park", status_code=HTTP_303_SEE_OTHER)
-            route.chain_pinned, route.pin_gate_id, route.pin_transit_id = True, gid, tid
-        else:
-            route.chain_pinned = False
-        db.flush()
-        msgs.append(f"цепочка закреплена: {route.hops}" if route.chain_pinned else "закрепление снято")
-    if not msgs:
-        flash(request, "Ничего не изменилось", "success")
-        return RedirectResponse("/admin/park", status_code=HTTP_303_SEE_OTHER)
+        route.chain_pinned, route.pin_gate_id, route.pin_transit_id = True, gid, tid
+    else:
+        route.chain_pinned = False
     db.commit()
     db.refresh(route)
-    flash(request, f"«{route.name}»: " + "; ".join(msgs), "success")
-    if pin_changed and route.gate_pool and route.pool_gates and not route.chain_problem:
+    flash(request, f"«{route.name}»: " + (f"закреплён: {route.hops}" if route.chain_pinned else "закрепление снято"),
+          "success")
+    if route.gate_pool and route.pool_gates and not route.chain_problem:
         problem = pool_ops.gate_pool_problem(db, route.gate_pool_id)
         if problem:
             flash(request, f"Релей не пересобран: {problem}", "error")
@@ -545,103 +556,7 @@ def _sync_route_dns(db: Session, route: Route) -> None:
             if rp.dns_provider_id:
                 dns_ops.sync_proto(db, rp, live, force=True)
     except Exception:
-        log.exception("DNS sync after chain change failed")
-
-
-@router.post("/admin/routes/{route_id}/transits")
-def admin_route_transit_add(
-    request: Request, route_id: int, node_id: str = Form(""), db: Session = Depends(get_db)
-):
-    """Add an exit1 to a chain: a regular exit of another route (it keeps serving
-    it) or a server only for chains. Takes effect with «Применить»."""
-    if not require_staff(request, db):
-        return RedirectResponse("/", status_code=HTTP_303_SEE_OTHER)
-    route = db.get(Route, route_id)
-    node = db.get(Node, int(node_id)) if node_id.strip().isdigit() else None
-    if route is None or not route.chain:
-        return RedirectResponse("/admin/park", status_code=HTTP_303_SEE_OTHER)
-    if node is None or node.role != ROLE_EXIT:
-        flash(request, "Выберите сервер-выход", "error")
-    elif node.id in {t.id for t in route.transits}:
-        flash(request, f"«{node.name}» уже exit1 этой цепочки", "error")
-    elif route.exit2 is not None and node.id == route.exit2.id or (
-            node.pool_id is not None and node.pool_id == route.pool_id):
-        flash(request, f"«{node.name}» — exit2 этой цепочки", "error")
-    else:
-        prio = max([l.priority for l in route.transit_links] or [0]) + 10
-        route.transit_links.append(RouteTransit(node_id=node.id, priority=prio))
-        db.commit()
-        flash(request, f"«{route.name}»: exit1 + «{node.name}». Нажмите «Применить» — на нём поднимется "
-                       f"транзит (порты {chain_ops.ports_note(route)}), гейты пересоберут релей.", "success")
-    return RedirectResponse("/admin/park", status_code=HTTP_303_SEE_OTHER)
-
-
-@router.post("/admin/routes/{route_id}/transits/{node_id}/delete")
-def admin_route_transit_delete(request: Request, route_id: int, node_id: int, db: Session = Depends(get_db)):
-    """Take an exit1 out of the chain: the gates stop sending the chain to it and its
-    forward is removed (its own services stay)."""
-    if not require_staff(request, db):
-        return RedirectResponse("/", status_code=HTTP_303_SEE_OTHER)
-    route = db.get(Route, route_id)
-    link = db.get(RouteTransit, (route_id, node_id)) if route else None
-    if route is None or link is None:
-        return RedirectResponse("/admin/park", status_code=HTTP_303_SEE_OTHER)
-    node = link.node
-    route.transit_links.remove(link)
-    note = ""
-    if route.chain_pinned and route.pin_transit_id == node_id:
-        route.chain_pinned, route.pin_transit_id = False, None
-        note = " Закрепление цепочки снято (был закреплён этот exit1)."
-    db.commit()
-    db.refresh(route)
-    flash(request, f"«{route.name}»: «{node.name}» больше не exit1.{note}", "success")
-    start_transit_jobs(request, db, [node])
-    if route.gate_pool and route.pool_gates and not pool_ops.gate_pool_problem(db, route.gate_pool_id):
-        start_relay_jobs(request, db, route.pool_gates, route.gate_pool.name)
-    return RedirectResponse("/admin/park", status_code=HTTP_303_SEE_OTHER)
-
-
-@router.post("/admin/routes/{route_id}/transits/{node_id}/priority")
-def admin_route_transit_priority(
-    request: Request, route_id: int, node_id: int, priority: int = Form(100), db: Session = Depends(get_db)
-):
-    """Failover order of the chain's exit1 servers (lower = preferred by the gates)."""
-    if not require_staff(request, db):
-        return RedirectResponse("/", status_code=HTTP_303_SEE_OTHER)
-    route = db.get(Route, route_id)
-    link = db.get(RouteTransit, (route_id, node_id)) if route else None
-    if route is None or link is None:
-        return RedirectResponse("/admin/park", status_code=HTTP_303_SEE_OTHER)
-    link.priority = max(0, int(priority))
-    db.commit()
-    db.refresh(route)
-    flash(request, f"«{route.name}»: порядок exit1 — {', '.join(t.name for t in route.transits)}", "success")
-    if route.gate_pool and route.pool_gates and not route.chain_problem \
-            and not pool_ops.gate_pool_problem(db, route.gate_pool_id):
-        start_relay_jobs(request, db, route.pool_gates, route.gate_pool.name)
-    return RedirectResponse("/admin/park", status_code=HTTP_303_SEE_OTHER)
-
-
-@router.post("/admin/routes/{route_id}/transits/{node_id}/move")
-def admin_route_transit_move(
-    request: Request, route_id: int, node_id: int, dir: str = Form("up"), db: Session = Depends(get_db)
-):
-    """«▲/▼» on the chain's exit1 list; the gates get the new order with their relay."""
-    from .admin_nodes import reorder
-
-    if not require_staff(request, db):
-        return RedirectResponse("/", status_code=HTTP_303_SEE_OTHER)
-    route = db.get(Route, route_id)
-    link = db.get(RouteTransit, (route_id, node_id)) if route else None
-    if route is None or link is None or not reorder(list(route.transit_links), link, dir):
-        return RedirectResponse("/admin/park", status_code=HTTP_303_SEE_OTHER)
-    db.commit()
-    db.refresh(route)
-    flash(request, f"«{route.name}»: порядок exit1 — {', '.join(t.name for t in route.transits)}", "success")
-    if route.gate_pool and route.pool_gates and not route.chain_problem \
-            and not pool_ops.gate_pool_problem(db, route.gate_pool_id):
-        start_relay_jobs(request, db, route.pool_gates, route.gate_pool.name)
-    return RedirectResponse("/admin/park", status_code=HTTP_303_SEE_OTHER)
+        log.exception("DNS sync after a transit change failed")
 
 
 @router.post("/admin/routes/{route_id}/reconcile")

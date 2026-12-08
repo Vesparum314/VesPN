@@ -1,14 +1,13 @@
-"""Chain routes (gate → exit1 → exit2): ports and bookkeeping.
+"""Routes through a transit pool («цепочки»: gate pool → transit pool → server pool):
+transit ports and bookkeeping.
 
-A chain route's clients enter through its gate pool like any gated route; the
-gates forward to one of the route's exit1 servers (failover by priority, or the
-pinned one), which forwards to exit2 — the single server of the route's pool that
-terminates the protocols. Gates and exit1 only see ciphertext (app/relay.py).
-
-An exit1 may be a regular exit of other routes (variant 1) or a server used only
-for the chain (variant 2). Either way it keeps serving whatever else it serves:
-the chain only adds a forward on the route's CHAIN PORTS — one per protocol,
-unique across all chains and clear of every port the servers use themselves.
+Clients enter through the route's gate pool like any gated route; the gates forward
+the route's TRANSIT PORTS to a member of its transit pool (failover in the pool's
+order, or the pinned member), which forwards to a live member of the route's server
+pool (failover there too). Gates and transit servers only see ciphertext
+(app/relay.py). A transit server may also be an ordinary exit of a server pool: the
+transit only adds a forward on the routes' transit ports — one per protocol, unique
+across all such routes and clear of every port the servers use themselves.
 """
 
 from __future__ import annotations
@@ -17,7 +16,7 @@ import secrets
 
 from sqlalchemy.orm import Session
 
-from .models import ROLE_EXIT, SYNC_PENDING, ExitPool, Node, Route, RouteProto, RouteTransit
+from .models import ExitPool, Node, Route, RouteProto
 
 CHAIN_PORT_MIN, CHAIN_PORT_MAX = 18100, 19999
 # Ports a server may use for something else: SSH, HTTP(S), 3x-ui's subscription
@@ -78,65 +77,37 @@ def reassign_busy(db: Session, route: Route, busy: set[tuple[str, int]]) -> list
 
 
 def routes_via(db: Session, node: Node) -> list[Route]:
-    """Chain routes `node` is an exit1 of."""
-    return (
-        db.query(Route)
-        .join(RouteTransit, RouteTransit.route_id == Route.id)
-        .filter(RouteTransit.node_id == node.id, Route.chain.is_(True))
-        .order_by(Route.id)
-        .all()
-    )
+    """Routes `node` forwards as a member of its transit pool."""
+    if node.transit_pool_id is None:
+        return []
+    return [r for r in db.query(Route).filter(Route.transit_pool_id == node.transit_pool_id).order_by(Route.id)
+            if any(t.id == node.id for t in r.transits)]
 
 
 def transit_node_ids(db: Session) -> set[int]:
-    """Every server that is an exit1 of some chain."""
-    return {
-        nid
-        for (nid,) in db.query(RouteTransit.node_id)
-        .join(Route, Route.id == RouteTransit.route_id)
-        .filter(Route.chain.is_(True))
-    }
+    """Every server that is in a transit pool."""
+    return {nid for (nid,) in db.query(Node.id).filter(Node.transit_pool_id.isnot(None))}
 
 
 def chains_touching(db: Session, node: Node) -> dict[str, list[Route]]:
-    """The chains that change when `node` is deleted — call it BEFORE deleting (the
-    rows themselves are dropped by models._node_gone):
-    {"via": chains it is an exit1 of or pinned in — their gates must rebuild the
-    relay; "exit2": chains it is the only exit2 of — left without one, their exit1
-    transits and gates must drop them}."""
+    """Routes through transit pools that change when `node` is deleted — call it
+    BEFORE deleting: {"via": routes it forwards as a transit server or is pinned in —
+    their gates must rebuild the relay; "exits": routes through a transit whose server
+    pool it is in — the transit servers must stop sending there}."""
     via = {r.id: r for r in routes_via(db, node)}
     for r in db.query(Route).filter(
-        Route.chain.is_(True), (Route.pin_gate_id == node.id) | (Route.pin_transit_id == node.id)
+        Route.transit_pool_id.isnot(None), (Route.pin_gate_id == node.id) | (Route.pin_transit_id == node.id)
     ):
         via[r.id] = r
-    exit2 = [r for r in chain_routes_to(db, node.pool_id) if len(r.pool.members) <= 1]
-    return {"via": sorted(via.values(), key=lambda r: r.id), "exit2": exit2}
+    return {"via": sorted(via.values(), key=lambda r: r.id), "exits": chain_routes_to(db, node.pool_id)}
 
 
 def chain_routes_to(db: Session, pool_id: int | None) -> list[Route]:
-    """Chain routes whose exit2 is in pool `pool_id`."""
+    """Routes through a transit pool whose server pool is `pool_id`."""
     if pool_id is None:
         return []
-    return db.query(Route).filter(Route.pool_id == pool_id, Route.chain.is_(True)).order_by(Route.id).all()
-
-
-def set_transits(db: Session, route: Route, node_ids: list[int]) -> None:
-    """Replace the route's exit1 list, in the given failover order."""
-    want = []
-    for nid in node_ids:
-        if nid not in want:
-            want.append(nid)
-    have = {l.node_id: l for l in route.transit_links}
-    for nid, link in list(have.items()):
-        if nid not in want:
-            route.transit_links.remove(link)
-    for i, nid in enumerate(want):
-        prio = (i + 1) * 10
-        if nid in have:
-            have[nid].priority = prio
-        else:
-            route.transit_links.append(RouteTransit(node_id=nid, priority=prio))
-    db.flush()
+    return (db.query(Route).filter(Route.pool_id == pool_id, Route.transit_pool_id.isnot(None))
+            .order_by(Route.id).all())
 
 
 def smart_client_port(db: Session, route: Route, protocol: str, usual: int) -> int | None:
@@ -173,49 +144,20 @@ def smart_client_port(db: Session, route: Route, protocol: str, usual: int) -> i
         rp.client_port = saved
 
 
-# --- creating / changing a chain (used by the admin handlers) -------------
-def exit2_pool(db: Session, route_name: str, node: Node, vless_port: int, awg_port: int) -> ExitPool:
-    """The pool exit2 is the one server of: its own pool if no route uses it and it
-    is alone there, else a fresh pool named after the route."""
-    if node.pool_id is not None:
-        ep = db.get(ExitPool, node.pool_id)
-        if ep is not None and not ep.routes and len(ep.members) <= 1:
-            return ep
-    from .pool import create_pool  # (pool imports this module)
-
-    ep = create_pool(db, route_name, vless_port=vless_port, awg_port=awg_port)
-    node.pool_id = ep.id
-    node.sync_state = SYNC_PENDING
-    return ep
-
-
-def check_exit2(db: Session, node: Node | None, route: Route | None = None) -> str:
-    """'' if `node` may become the chain's exit2, else why not."""
-    if node is None or node.role != ROLE_EXIT:
-        return "Выберите сервер-выход для exit2"
-    if route is not None and node.pool_id == route.pool_id:
-        return ""
-    if node.pool_id is not None:
-        ep = db.get(ExitPool, node.pool_id)
-        if ep is not None and (ep.routes or len(ep.members) > 1):
-            return (f"«{node.name}» — в пуле «{ep.name}» другого маршрута: exit2 — отдельный сервер "
-                    f"(свободный или один в свободном пуле)")
-    return ""
-
-
+# --- changing a route through a transit (used by the admin handlers) ---------
 def check_pin(route: Route, gate_id: int | None, transit_id: int | None) -> str:
-    """'' if the chain may be pinned to this gate and exit1, else why not."""
+    """'' if the route may be pinned to this gate and transit server, else why not."""
     if gate_id is None or transit_id is None:
-        return "Для закрепления выберите гейт и exit1"
+        return "Для закрепления выберите гейт и сервер транзита"
     if gate_id not in {g.id for g in route.pool_gates}:
         return "Закреплённый гейт должен быть в пуле гейтов маршрута"
     if transit_id not in {t.id for t in route.transits}:
-        return "Закреплённый exit1 должен быть среди exit1 цепочки"
+        return "Закреплённый сервер транзита должен быть в пуле транзита маршрута"
     return ""
 
 
 def ports_note(route: Route) -> str:
-    """The chain ports on exit1, for messages: «VLESS :18123, …»."""
+    """The transit ports, for messages: «VLESS :18123, …»."""
     return ", ".join(f"{rp.label} :{rp.chain_port}" for rp in route.protos_sorted if rp.chain_port)
 
 

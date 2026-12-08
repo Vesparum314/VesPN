@@ -110,8 +110,6 @@ def route_health(r: Route, gst: dict[int, dict], crt: dict) -> dict:
 
 def readiness(r: Route, crt: dict, relay_problem: str) -> list[dict]:
     """The route's setup sequence, each step done or not, with what's left."""
-    if r.chain:
-        return _chain_readiness(r, crt, relay_problem)
     servers = r.pool.members if r.pool else []
     deployed = [s for s in servers if s.sync_state == "synced"]
     steps = [
@@ -121,39 +119,24 @@ def readiness(r: Route, crt: dict, relay_problem: str) -> list[dict]:
          "d": f"{len(deployed)} из {len(servers)}" + (" — «Применить» доставит недостающее"
                                                       if len(deployed) < len(servers) else "")},
     ]
+    if r.chain:
+        ts = r.transits
+        tp = r.transit_pool
+        steps.append({"t": "Серверы в пуле транзита", "ok": bool(ts),
+                      "d": (", ".join(t.name for t in ts) or f"в «{tp.name}» нет подходящих")
+                           + (f" — «{tp.name}»" if ts else "")})
+        if r.chain_pinned:
+            pg, pt = r.pin_gate, r.pin_transit
+            steps.append({"t": "Маршрут закреплён", "ok": bool(r.gates) and bool(r.active_transits),
+                          "d": f"{pg.name if pg else '?'} → {pt.name if pt else '?'} → пул «{r.pool.name if r.pool else '?'}»"})
+        ports = [f"{rp.label}: {rp.chain_port}" for rp in r.protos_sorted if rp.chain_port]
+        steps.append({"t": "Порты транзита", "ok": not any(rp.chain_port is None for rp in r.protos),
+                      "d": " · ".join(ports) or "—"})
     if r.is_direct:
         steps.append({"t": "Вход", "ok": True, "d": "напрямую — клиенты идут на серверы пула"})
     else:
         steps.append({"t": "Гейты в пуле, релей собирается", "ok": bool(r.gates) and not relay_problem,
                       "d": relay_problem or f"{len(r.gates)} гейт. в пуле «{r.gate_pool.name}»"})
-    return steps + _proto_steps(r, crt)
-
-
-def _chain_readiness(r: Route, crt: dict, relay_problem: str) -> list[dict]:
-    """Setup steps of a chain route (gate → exit1 → exit2)."""
-    ex2 = r.exit2
-    n2 = len(r.pool.members) if r.pool else 0
-    steps = [{"t": "exit2 — один сервер", "ok": ex2 is not None,
-              "d": (f"«{ex2.name}»" + (", закреплён" if r.chain_pinned else "")) if ex2 else
-                   ("не выбран" if n2 == 0 else f"в пуле {n2} серверов — нужен ровно один")}]
-    if ex2 is not None:
-        steps.append({"t": "exit2 развёрнут", "ok": ex2.sync_state == "synced",
-                      "d": "да" if ex2.sync_state == "synced" else "«Применить» развернёт его"})
-    ts = r.transits
-    steps.append({"t": "exit1 выбраны", "ok": bool(ts),
-                  "d": ", ".join(t.name + (" (закреплён)" if r.chain_pinned and t.id == r.pin_transit_id else "")
-                                 for t in ts) or "ни одного"})
-    if r.chain_pinned:
-        pg, pt = r.pin_gate, r.pin_transit
-        ok = bool(r.gates) and bool(r.active_transits) and ex2 is not None
-        steps.append({"t": "Цепочка закреплена", "ok": ok,
-                      "d": f"{pg.name if pg else '?'} → {pt.name if pt else '?'} → {ex2.name if ex2 else '?'}"})
-    steps.append({"t": "Гейты в пуле, релей собирается", "ok": bool(r.gates) and not relay_problem,
-                  "d": relay_problem or (f"{len(r.gates)} гейт. в пуле «{r.gate_pool.name}»"
-                                         if r.gate_pool else "пул гейтов не выбран")})
-    ports = [f"{rp.label}: {rp.chain_port}" for rp in r.protos_sorted if rp.chain_port]
-    steps.append({"t": "Порты на exit1", "ok": not any(rp.chain_port is None for rp in r.protos),
-                  "d": " · ".join(ports) or "—"})
     return steps + _proto_steps(r, crt)
 
 
@@ -225,7 +208,7 @@ def attention(routes: list[Route], gate_pools: list[GatePool], orphans: list[Nod
                         "actions": [{"label": "Открыть маршрут", "open": r.id}]})
         for t in r.transits if r.chain else []:
             if t.job_state == "error" and t.job_message and not t.job_running:
-                out.append({"sev": "warn", "name": t.name, "text": f"exit1 цепочки «{r.name}»: ошибка",
+                out.append({"sev": "warn", "name": t.name, "text": f"транзит маршрута «{r.name}»: ошибка",
                             "detail": t.job_message[:160],
                             "actions": [{"label": f"Применить «{r.name}»", "post": f"/admin/routes/{r.id}/apply"}]})
         if not r.groups:
@@ -247,8 +230,10 @@ def monitor_view(snap: dict | None, routes: list[Route], health: dict[int, dict]
     """What the last monitor check adds to «Парк» (app/monitor.py):
     states {route id: ok|warn|bad|off} — the worse of setup health and the live check;
     diag {route id: card}; paths {route id: [{gate, ok, why, hops: [{name, ok}], tail}]}
-    — the client path through each entry gate; exit1 {route id: [server names every
-    gate of the chain sees]}; dead — exits nobody sees; at — when it was checked."""
+    — the client path through each entry gate (through a transit: gate → transit
+    server → the server its daemon sends to); exit1 {route id: [servers every gate of
+    the route sees — candidates for its transit pool]}; dead — exits nobody sees;
+    at — when it was checked."""
     from . import monitor
 
     snap = snap or {}
@@ -260,7 +245,6 @@ def monitor_view(snap: dict | None, routes: list[Route], health: dict[int, dict]
         states[r.id] = h if h == "off" or _WORSE[h] >= _WORSE[m] else m
     diag = {d["route_id"]: d for d in snap.get("diagnoses") or [] if d.get("route_id")}
     m = snap.get("matrix") or {}
-    tails = {t["route"]: t for t in m.get("tails", [])}
     paths: dict[int, list[dict]] = {}
     for e in snap.get("routes", []):
         rid = e.get("route_id")
@@ -276,22 +260,83 @@ def monitor_view(snap: dict | None, routes: list[Route], health: dict[int, dict]
         elif e.get("daemon") != "active":
             why = f"релей-демон: {e.get('daemon') or '?'}"
         elif not act:
-            why = "не видит ни одного " + ("exit1" if e.get("chain") else "выхода")
+            why = "не видит ни одного " + ("сервера транзита" if e.get("chain") else "выхода")
         else:
             why = ""
-        t = tails.get(e.get("route")) if e.get("chain") else None
+        beyond, tail = None, None
+        if e.get("chain"):  # transit → the server its daemon sends to
+            xs = e.get("exits", [])
+            on = next((x for x in xs if x["name"] in act), None) or (xs[0] if xs else None)
+            if on is not None:
+                beyond = ", ".join(on.get("beyond") or []) or None
+                tail = bool(on.get("beyond")) if on.get("transit") == "active" else None
         paths.setdefault(rid, []).append({"gate": e.get("gate"), "ok": ok, "unknown": bool(e.get("unknown")),
-                                          "why": why, "hops": hops, "exit2": e.get("exit2"),
-                                          "tail": t.get("ok") if t else None})
+                                          "why": why, "hops": hops, "exit2": beyond or e.get("pool"),
+                                          "tail": tail})
     cells = m.get("cells") or {}
     exit1: dict[int, list[str]] = {}
     for r in routes:
         if not r.chain or not r.gates:
             continue
-        mine = {t.id for t in r.transits} | ({r.exit2.id} if r.exit2 else set())
+        mine = {t.id for t in r.transits} | {x.id for x in r.exits}
         exit1[r.id] = [c["name"] for c in m.get("exits", [])
                        if c["id"] not in mine and c.get("alive")
                        and all(((cells.get(str(g.id)) or {}).get(str(c["id"])) or [None])[0] for g in r.gates)]
     dead = [c["name"] for c in m.get("exits", []) if c["kind"] != "free" and not c.get("alive")]
     return {"states": states, "diag": diag, "paths": paths, "exit1": exit1, "dead": dead,
             "at": snap.get("at"), "has": bool(snap)}
+
+
+ROUTE_COLORS = ("#C9A24A", "#B784C9", "#7FA7C9", "#8DB06A", "#E07A5F", "#5FB3A9", "#D98CB3", "#A9A15F")
+
+
+def scheme(routes: list[Route], gate_pools: list, transit_pools: list, exit_pools: list,
+           mon: dict, gst: dict[int, dict]) -> dict:
+    """The «Схема» view: columns of POOLS (gates → transit → exits) with their servers,
+    routes as coloured lines through them — one strand per entry gate, broken where
+    the last check saw it broken. {gates, transits, exits: [{key, id, name, servers:
+    [{id, name, ip, dot, cc, egress, also}], routes}], routes: [{id, name, color,
+    protos, sev, word, path: [keys], strands: [{gate, broken}], tail_broken}]}"""
+    dead = set(mon.get("dead") or [])
+
+    def srv(n, also="", exit_=False):
+        if n.is_gate:
+            st = gst.get(n.id, {})
+            dot = "ok" if st.get("live", True) and st.get("probed") else ("warn" if not st.get("probed") else "bad")
+        else:
+            dot = "bad" if n.name in dead or n.sync_state == "unreachable" else (
+                "ok" if n.sync_state == "synced" else "warn")
+        return {"id": n.id, "name": n.name, "ip": n.public_host, "dot": dot, "also": also,
+                "cc": (n.egress_country or "").lower() if exit_ else "",
+                "egress": n.egress_ip if exit_ and n.egress_ip and n.egress_ip != n.public_host else ""}
+
+    used_g = {r.gate_pool_id for r in routes if r.gate_pool_id}
+    used_t = {r.transit_pool_id for r in routes if r.transit_pool_id}
+    used_e = {r.pool_id for r in routes if r.pool_id}
+    gates = [{"key": f"g{gp.id}", "id": gp.id, "name": gp.name, "used": gp.id in used_g,
+              "servers": [srv(g) for g in gp.gates]} for gp in gate_pools]
+    transits = [{"key": f"t{tp.id}", "id": tp.id, "name": tp.name, "used": tp.id in used_t,
+                 "servers": [srv(n, "также выход" if n.pool_id else "") for n in tp.nodes]} for tp in transit_pools]
+    exits = [{"key": f"e{ep.id}", "id": ep.id, "name": ep.name, "used": ep.id in used_e,
+              "servers": [srv(n, "также транзит" if n.transit_pool_id else "", True)
+                          for n in sorted(ep.members, key=lambda n: (n.priority, n.id))]} for ep in exit_pools]
+    out_routes = []
+    for i, r in enumerate(routes):
+        path = ([f"g{r.gate_pool_id}"] if r.gate_pool_id else []) + \
+               ([f"t{r.transit_pool_id}"] if r.transit_pool_id else []) + ([f"e{r.pool_id}"] if r.pool_id else [])
+        paths = {p["gate"]: p for p in (mon.get("paths") or {}).get(r.id, [])}
+        strands = [{"gate": g.id, "broken": (paths[g.name]["ok"] is False and not paths[g.name]["unknown"])
+                    if g.name in paths else None} for g in r.gates]
+        tails = [p["tail"] for p in paths.values() if p.get("tail") is not None]
+        d = (mon.get("diag") or {}).get(r.id)
+        sev = (mon.get("states") or {}).get(r.id, "ok")
+        out_routes.append({
+            "id": r.id, "name": r.name, "color": ROUTE_COLORS[i % len(ROUTE_COLORS)],
+            "protos": [rp.protocol for rp in r.protos_sorted if rp.enabled], "paused": not r.active_protocols,
+            "sev": "off" if not r.enabled else sev,
+            "word": "выключен" if not r.enabled else (d["kind_label"] if d and d.get("sev") != "info" else (
+                "работает" if sev == "ok" else "есть замечания")),
+            "path": path, "direct": r.is_direct, "strands": strands,
+            "tail_broken": bool(tails) and not any(tails),
+        })
+    return {"gates": gates, "transits": transits, "exits": exits, "routes": out_routes}
