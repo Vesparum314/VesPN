@@ -58,6 +58,7 @@ def init_db() -> None:
     _add_columns()
     _migrate_route_gates()
     _migrate_route_protocols()
+    _migrate_chains()
     _reset_orphaned_jobs()
     _seed_default_group()
     _migrate_announcement()
@@ -216,6 +217,54 @@ def _add_columns() -> None:
             conn.exec_driver_sql("ALTER TABLE routes ADD COLUMN pin_transit_id INTEGER")
         if "chain_port" not in cols("route_protocols"):
             conn.exec_driver_sql("ALTER TABLE route_protocols ADD COLUMN chain_port INTEGER")
+        # An announcement may end by itself (the «before you delete» dialog posts one
+        # for a few days).
+        if "expires_at" not in cols("announcements"):
+            conn.exec_driver_sql("ALTER TABLE announcements ADD COLUMN expires_at DATETIME")
+        # Transit pools (gate pool → transit pool → server pool) and where a server
+        # goes out to the internet.
+        ncols = cols("nodes")
+        for col, ddl in (("transit_pool_id", "INTEGER"),
+                         ("transit_priority", "INTEGER NOT NULL DEFAULT 100"),
+                         ("egress_ip", "VARCHAR(64) NOT NULL DEFAULT ''"),
+                         ("egress_country", "VARCHAR(2) NOT NULL DEFAULT ''"),
+                         ("egress_manual", "BOOLEAN NOT NULL DEFAULT 0"),
+                         ("egress_checked_at", "DATETIME")):
+            if col not in ncols:
+                conn.exec_driver_sql(f"ALTER TABLE nodes ADD COLUMN {col} {ddl}")
+        if "transit_pool_id" not in cols("routes"):
+            conn.exec_driver_sql("ALTER TABLE routes ADD COLUMN transit_pool_id INTEGER")
+
+
+def _migrate_chains() -> None:
+    """One-time: chains used to list their exit1 servers per route (route_transits,
+    routes.chain) and to take exactly one exit2 (the route's pool). Now a route goes
+    through a TRANSIT POOL. Each old chain gets one: its exit1 servers become the
+    members (in the old order), the route points at it; chains sharing an exit1 share
+    the pool (a server is in one transit pool). The route's server pool, chain ports,
+    client ports and pinning stay as they were, so client configs don't change."""
+    with engine.begin() as conn:
+        rows = conn.exec_driver_sql(
+            "SELECT id, name FROM routes WHERE chain = 1 AND transit_pool_id IS NULL ORDER BY id").fetchall()
+        for rid, rname in rows:
+            links = conn.exec_driver_sql(
+                "SELECT t.node_id, t.priority, n.transit_pool_id FROM route_transits t "
+                "JOIN nodes n ON n.id = t.node_id WHERE t.route_id = ? ORDER BY t.priority, t.node_id",
+                (rid,)).fetchall()
+            pool_id = next((tp for _n, _p, tp in links if tp), None)
+            if pool_id is None:
+                base = name = f"transit-{rname}"
+                k = 1
+                while conn.exec_driver_sql("SELECT 1 FROM transit_pools WHERE name = ?", (name,)).fetchone():
+                    k += 1
+                    name = f"{base}-{k}"
+                conn.exec_driver_sql("INSERT INTO transit_pools (name) VALUES (?)", (name,))
+                pool_id = conn.exec_driver_sql("SELECT id FROM transit_pools WHERE name = ?", (name,)).fetchone()[0]
+            for nid, prio, tp in links:
+                if not tp:
+                    conn.exec_driver_sql("UPDATE nodes SET transit_pool_id = ?, transit_priority = ? WHERE id = ?",
+                                         (pool_id, prio or 100, nid))
+            conn.exec_driver_sql("UPDATE routes SET transit_pool_id = ? WHERE id = ?", (pool_id, rid))
 
 
 def _migrate_route_gates() -> None:

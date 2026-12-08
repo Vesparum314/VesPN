@@ -23,7 +23,10 @@ def admin_notifications(request: Request, db: Session = Depends(get_db)):
         return RedirectResponse("/", status_code=HTTP_303_SEE_OTHER)
     items = db.query(Announcement).order_by(Announcement.created_at.desc()).all()
     groups = db.query(Group).order_by(Group.name).all()
-    return render(request, "admin_notifications.html", user=admin, items=items, groups=groups)
+    from datetime import datetime, timezone
+
+    return render(request, "admin_notifications.html", user=admin, items=items, groups=groups,
+                  now_naive=datetime.now(timezone.utc).replace(tzinfo=None))
 
 
 @router.post("/admin/notifications")

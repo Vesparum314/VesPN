@@ -350,16 +350,22 @@ def _monitor_cycle(alert: bool) -> None:
         snap = monitor.run_checks(db)
         if not alert:
             return
-        probs = snap.get("problems", [])
-        sig = json.dumps(sorted(probs), ensure_ascii=False)
+        # Compared between checks: the «what's broken» cards (minus the ones the admin
+        # muted for a while) — a new or worse card alerts, the last one gone says so.
+        muted = monitor.mutes(db)
+        probs = monitor.alert_signature(snap, muted)
+        sig = json.dumps(probs, ensure_ascii=False)
         s = db.get(Setting, "monitor_last_alert")
         prev = s.value if s else ""
         if sig != prev:
             sent = True
             if probs:
-                sent = broadcast(f"🚨 {settings.brand_name} · мониторинг:\n\n" + monitor.summarize(snap))
+                sent = broadcast(f"🚨 {settings.brand_name} · мониторинг:\n\n" + monitor.summarize(snap, muted))
             elif prev not in ("", "[]"):
-                sent = broadcast(f"✅ {settings.brand_name}: проблемы устранены.\n\n" + monitor.summarize(snap))
+                quiet = sum(1 for d in snap.get("diagnoses") or [] if d["key"] in muted)
+                sent = broadcast(f"✅ {settings.brand_name}: проблемы устранены"
+                                 + (f" (без напоминаний ещё {quiet})" if quiet else "") + ".\n\n"
+                                 + monitor.summarize(snap, muted))
             if sent:  # only remember the alert once it actually went out (else retry next cycle)
                 if s is None:
                     db.add(Setting(key="monitor_last_alert", value=sig))

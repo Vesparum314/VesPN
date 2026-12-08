@@ -12,14 +12,94 @@
 {% if not snap %}
   <div class="flash flash-info">Проверок ещё не было — нажмите «Проверить сейчас».</div>
 {% else %}
-  <div class="sub" style="margin-bottom:12px">Последняя проверка: <span class="mono">{{ snap.at }}</span> UTC</div>
+  <div class="sub" style="margin-bottom:12px">Последняя проверка: <span class="mono">{{ snap.at|ago }}</span></div>
 
-  {% if snap.problems %}
+  {% macro act(a, first) %}{% if a.post %}<form method="post" action="{{ a.post }}">{% for k, v in (a.fields or {}).items() %}<input type="hidden" name="{{ k }}" value="{{ v }}">{% endfor %}<button class="btn {{ 'btn-primary' if first else 'btn-ghost' }} btn-xs">{{ a.label }}</button></form>{% else %}<a class="btn {{ 'btn-primary' if first else 'btn-ghost' }} btn-xs" href="{{ a.href }}">{{ a.label }}</a>{% endif %}{% endmacro %}
+  {% set diags = snap.diagnoses or [] %}
+  {% if diags %}
+  <div class="k" style="margin-bottom:8px">Что сломано и почему · {{ diags|length }}</div>
+  <div class="diag">
+    {% for d in diags %}
+    <div class="dg {{ d.sev if d.sev != 'bad' else '' }}{{ ' muted' if d.key in mutes }}">
+      <div class="ic">{{ '✕' if d.sev == 'bad' else ('?' if d.sev == 'info' else ('½' if d.kind_label != d.cause_label else '!')) }}</div>
+      <div class="tt"><h3>{{ d.title }}</h3>{% if d.chain %}<span class="badge b-chain">цепочка</span>{% endif %}
+        <span class="kind">{{ d.kind_label }}</span>{% if d.kind_label != d.cause_label %}<span class="kind">{{ d.cause_label }}</span>{% endif %}
+        <span class="since">{{ d.since|since }}</span></div>
+      <div class="why">{{ d.text }}</div>
+      <div>
+        {% set im = d.impact %}
+        {% if im and im.devices is defined %}
+          <div class="imp">{% if im.lost %}Без связи: <b class="c-bad">{{ im.lost }} устр. у {{ im.users }} польз.</b>{% else %}Устройств на маршруте: {{ im.devices }}{% endif %}
+            {% if im.subs %} · подписок переключится сами: {{ im.subs }}{% endif %}
+            {% if im.stranded %} · <b class="c-bad">без связи совсем: {{ im.stranded }}</b>{% endif %}</div>
+        {% elif im and im.links %}
+          <div class="imp">Одиночных конфигов на маршруте: <b class="c-warn">{{ im.links }}</b> — с неработающим входом они не подключатся</div>
+        {% endif %}
+        {% if d.actions %}<div class="acts">{% for a in d.actions %}{{ act(a, loop.first and a.label != 'Открыть маршрут') }}{% endfor %}</div>{% endif %}
+        {% if d.hint %}<div class="imp" style="margin-top:6px">{{ d.hint }}</div>{% endif %}
+        {% if d.sev != 'info' %}
+        <div class="marks">
+          {% if d.route_id %}
+          <form method="post" action="/admin/monitor/ack"><input type="hidden" name="route_id" value="{{ d.route_id }}">
+            {% if d.route_id in acks %}<input type="hidden" name="on" value="0"><span class="c-ok">✓ клиенты видят «уже чиним»</span> <button class="linkbtn">снять</button>
+            {% else %}<input type="hidden" name="on" value="1"><button class="linkbtn" title="Клиенты маршрута увидят, что о сбое знают и его чинят. Снимется само, когда маршрут заработает.">Отметить «чиним» для клиентов</button>{% endif %}
+          </form>{% endif %}
+          <form method="post" action="/admin/monitor/mute"><input type="hidden" name="key" value="{{ d.key }}">
+            {% if d.key in mutes %}<input type="hidden" name="days" value="0"><span>🔕 без напоминаний до {{ mutes[d.key][8:10] }}.{{ mutes[d.key][5:7] }}</span> <button class="linkbtn">вернуть</button>
+            {% else %}<input type="hidden" name="days" value="7"><button class="linkbtn" title="Бот не будет присылать тревоги об этом 7 дней; на странице карточка останется">Не напоминать 7 дней</button>{% endif %}
+          </form>
+        </div>
+        {% endif %}
+      </div>
+    </div>
+    {% endfor %}
+  </div>
+  {% elif snap.problems %}
     <div class="flash flash-error"><b>⚠️ Проблемы:</b><ul style="margin:6px 0 0 18px">{% for p in snap.problems %}<li>{{ p }}</li>{% endfor %}</ul></div>
   {% else %}
     <div class="flash flash-success">Проблем нет — всё работает.</div>
   {% endif %}
 
+  {% set m = snap.matrix or {} %}
+  {% if m.gates and m.exits %}
+  {% set groups = [('exit', 'выходы маршрутов'), ('exit1', 'exit1 цепочек'), ('free', 'без маршрута')] %}
+  <div class="panel" id="mx">
+    <div class="panel-h"><h2>Связность · гейты × выходы</h2>
+      <div class="seg" role="tablist" aria-label="Какие пары показать"><button type="button" aria-selected="true" data-only="0">Все пары</button><button type="button" aria-selected="false" data-only="1">Только рабочие пары</button></div>
+    </div>
+    <div class="sub" style="padding:10px 16px 4px">Кто кого видит по портам трафика, проверка с каждого гейта. <b>Рамка</b> — пара, через которую идёт маршрут; остальные клетки показывают запасной путь: какой выход можно добавить, чтобы маршрут ожил. Нажмите клетку — подробности.</div>
+    <div class="mx-wrap"><table class="mx" id="mxt">
+      <thead>
+        <tr><th></th>{% for kind, label in groups %}{% set n = m.exits|selectattr('kind', 'equalto', kind)|list|length %}{% if n %}<th class="grp{{ ' sep' if not loop.first }}" colspan="{{ n }}">{{ label }}</th>{% endif %}{% endfor %}</tr>
+        <tr><th></th>{% for kind, label in groups %}{% for c in m.exits if c.kind == kind %}<th{% if loop.first and kind != 'exit' %} class="sep"{% endif %}><span class="colx" title="{{ c.label }} :{{ c.port }}{{ ' · пул ' ~ c.pool if c.pool }}"><span class="sdot {{ 'ok' if c.alive else 'bad' }}"></span>{{ c.name }}</span></th>{% endfor %}{% endfor %}</tr>
+      </thead>
+      <tbody>
+      {% for g in m.gates %}
+        {% set row = m.cells[g.id|string] %}
+        <tr><th class="rowh"><span class="nm"><span class="sdot {{ 'ok' if g.reach else 'bad' }}"></span>{{ g.name }}</span><small>{{ g.pool or '—' }}{% if g.routes %} · {{ g.routes|join(', ') }}{% endif %}</small></th>
+        {% for kind, label in groups %}{% for c in m.exits if c.kind == kind %}{% set v = row[c.id|string] %}
+          <td{% if loop.first and kind != 'exit' %} class="sep"{% endif %}><button type="button" class="cell {{ 'ok' if v[0] else ('unk' if v[0] is none else 'bad') }}{{ ' srv' if v[1] }}"
+            data-g="{{ g.name }}" data-e="{{ c.name }}" data-port="{{ c.label }} :{{ c.port }}" data-ok="{{ 'none' if v[0] is none else v[0]|lower }}"
+            data-srv="{{ v[1]|lower }}" data-alive="{{ c.alive|lower }}" data-seen="{{ c.seen }}" data-reach="{{ g.reach|lower }}" title="{{ g.name }} → {{ c.name }}">{{ '✓' if v[0] else ('?' if v[0] is none else '✕') }}</button></td>
+        {% endfor %}{% endfor %}</tr>
+      {% endfor %}
+      </tbody>
+    </table></div>
+    <div class="mx-det" id="mxd"><span class="c-mut">Нажмите клетку — подробности по паре.</span></div>
+    <div class="mx-legend">
+      <span><i class="cell ok srv">✓</i> видит, идёт маршрут</span>
+      <span><i class="cell ok">✓</i> видит, запасной путь</span>
+      <span><i class="cell bad srv">✕</i> не видит — маршрут страдает</span>
+      <span><i class="cell bad">✕</i> не видит</span>
+      <span><i class="cell unk">?</i> гейт недоступен</span>
+      {% for t in m.tails %}<span class="mono">{{ t.route }}: {{ t.exit1|join(', ') }} → {{ t.exit2 }} {% if t.ok %}<span class="c-ok">✓</span>{% elif t.ok is none %}?{% else %}<span class="c-bad">✕</span>{% endif %}</span>{% endfor %}
+    </div>
+  </div>
+  {% elif m.error %}
+    <div class="flash flash-info">Матрица связности не собрана: {{ m.error }}</div>
+  {% endif %}
+
+  <details class="panel" style="padding:0"><summary style="padding:14px 18px;cursor:pointer;font-weight:600">Подробно: клиентский путь по гейтам и управляемость нод</summary>
   <div class="panel">
     <div class="panel-h"><h2>Клиентский путь · гейт → выходы</h2></div>
     <div class="sub" style="padding:0 16px 8px">Достижимость выходов <b>с их гейта</b> по портам трафика (VLESS/AWG) + живое состояние релей-демона. Это то, что реально важно клиентам.</div>
@@ -66,6 +146,7 @@
       </tbody>
     </table></div>
   </div>
+  </details>
 {% endif %}
 
 <div class="panel">
@@ -123,4 +204,29 @@
     </form>
   </div>
 </div>
+{% endblock %}
+{% block scripts %}
+<script>
+(function(){
+  var t = document.getElementById("mxt"), det = document.getElementById("mxd");
+  if (!t) return;
+  function esc(s){ var d = document.createElement("div"); d.textContent = s; return d.innerHTML; }
+  t.addEventListener("click", function(ev){
+    var b = ev.target.closest(".cell"); if (!b) return;
+    t.querySelectorAll(".cell[aria-pressed]").forEach(function(x){ x.removeAttribute("aria-pressed"); });
+    b.setAttribute("aria-pressed", "true");
+    var d = b.dataset, ok = d.ok === "true", none = d.ok === "none", srv = d.srv === "true", hint;
+    if (none) hint = "гейт недоступен с хаба — пара не проверена";
+    else if (!ok && d.alive !== "true") hint = "выход не отвечает ни с одного гейта — дело в самом сервере, а не в связи";
+    else if (srv) hint = ok ? "через эту пару идёт маршрут" : "<b class=\"c-bad\">через эту пару идёт маршрут — из-за неё он страдает</b>";
+    else hint = ok ? "<span class=\"c-ok\">гейт видит этот выход — его можно взять в пул маршрутов этого гейта</span>" : "запасным путём для этого гейта не подойдёт";
+    det.innerHTML = "<span class=\"pair\">" + esc(d.g) + " → " + esc(d.e) + "</span><span class=\"mono c-mut\">" + esc(d.port) + " " + (none ? "?" : (ok ? "✓" : "✕")) + "</span><span>" + hint + "</span><span class=\"c-mut\" style=\"margin-left:auto;font-size:12.5px\">выход виден с гейтов: " + esc(d.seen) + "</span>";
+  });
+  var first = t.querySelector(".cell.bad.srv"); if (first) first.click();
+  document.querySelectorAll("[data-only]").forEach(function(b){ b.addEventListener("click", function(){
+    document.querySelectorAll("[data-only]").forEach(function(x){ x.setAttribute("aria-selected", x === b ? "true" : "false"); });
+    t.classList.toggle("only-srv", b.dataset.only === "1");
+  }); });
+})();
+</script>
 {% endblock %}

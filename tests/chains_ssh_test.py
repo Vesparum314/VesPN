@@ -17,7 +17,7 @@ sys.path.insert(0, PROJ)
 from app import chain, monitor, node_ssh, nodes, relay  # noqa: E402
 from app import pool as pool_ops  # noqa: E402
 from app.db import SessionLocal, init_db  # noqa: E402
-from app.models import GatePool, Node, Route, RouteProto  # noqa: E402
+from app.models import GatePool, Node, Route, RouteProto, TransitPool  # noqa: E402
 
 init_db()
 ok = 0
@@ -46,19 +46,21 @@ def node(name, ip, role="exit", **kw):
 g1 = node("g1", "10.0.0.1", "gate", gate_pool_id=gp.id, priority=10)
 g2 = node("g2", "10.0.0.2", "gate", gate_pool_id=gp.id, priority=20)
 p1 = pool_ops.create_pool(db, "eu")
-e1 = node("e1", "10.1.0.1", pool_id=p1.id, sync_state="synced")
-t1 = node("t1", "10.2.0.1")
+tp = TransitPool(name="tr")
+db.add(tp)
+db.flush()
+e1 = node("e1", "10.1.0.1", pool_id=p1.id, sync_state="synced", transit_pool_id=tp.id, transit_priority=10)
+t1 = node("t1", "10.2.0.1", transit_pool_id=tp.id, transit_priority=20)
 p2 = pool_ops.create_pool(db, "ch")
 x2 = node("x2", "10.3.0.1", pool_id=p2.id, sync_state="synced")
 db.flush()
 r1 = Route(name="eu", gate_pool_id=gp.id, pool_id=p1.id)
-ch = Route(name="ch", gate_pool_id=gp.id, pool_id=p2.id, chain=True)
+ch = Route(name="ch", gate_pool_id=gp.id, pool_id=p2.id, transit_pool_id=tp.id)
 db.add_all([r1, ch])
 db.flush()
 r1.protos.append(RouteProto(protocol="vless", enabled=True, client_port=443))
 ch.protos.append(RouteProto(protocol="vless", enabled=True))
 ch.protos.append(RouteProto(protocol="awg", enabled=True))
-chain.set_transits(db, ch, [e1.id, t1.id])
 chain.assign_chain_ports(db, ch)
 db.commit()
 vport = ch.proto("vless").chain_port
@@ -79,7 +81,7 @@ class FakeSSH:
             e = OSError("g1 down")
             e.vespn_hop = "10.0.0.1"
             raise e
-        if hops == ["10.0.0.2", "10.1.0.1"]:  # e1 can't reach exit2
+        if hops == ["10.0.0.2", "10.1.0.1"]:  # e1 can't reach the exit
             e = OSError("e1 → x2 refused")
             raise e
         return self
@@ -178,7 +180,7 @@ try:
 finally:
     relay._put_file = real_put
 
-# --- provision_transit: a busy chain port is moved, gates/exit1s follow -------
+# --- provision_transit: a busy transit port is moved, gates/other transit servers follow ---
 moved_gates, moved_tr = [], []
 
 
@@ -216,7 +218,8 @@ class Sess:
             return 0, "active\n", ""
         if "journalctl" in cmd and "grep active=" in cmd:
             return 0, ("vespn-relay: pool=eu active=['10.1.0.1'] (healthy=['10.1.0.1'])\n"
-                       "vespn-relay: pool=ch/exit1 active=['10.1.0.1'] (healthy=['10.1.0.1', '10.2.0.1'])\n"), ""
+                       "vespn-relay: pool=tr active=['10.1.0.1'] (healthy=['10.1.0.1', '10.2.0.1'])\n"
+                       "vespn-transit: pool=ch active=['10.3.0.1'] (healthy=['10.3.0.1'])\n"), ""
         if "/dev/tcp/" in cmd:
             return 0, "OPEN\n", ""
         if "nc -u" in cmd:
@@ -235,9 +238,12 @@ chain_rows = [r for r in snap["routes"] if r.get("chain")]
 check(len(chain_rows) == 2 and all(r["active"] == ["e1"] for r in chain_rows), f"chain rows {chain_rows}")
 check(chain_rows[0]["exits"][0]["tcp"] == {f"VLESS :{vport}": True}, chain_rows[0]["exits"][0]["tcp"])
 x2row = next(n for n in snap["nodes"] if n["name"] == "x2")
-check(x2row["mgmt_ok"] and x2row["via"] == "через g1 → e1", f"exit2 mgmt {x2row}")
+check(x2row["mgmt_ok"] and x2row["via"] == "через g1 → e1", f"exit behind transit: mgmt {x2row}")
 t1row = next(n for n in snap["nodes"] if n["name"] == "t1")
-check(t1row["mgmt_ok"] and t1row["via"] == "через g1", f"exit1 mgmt {t1row}")
+check(t1row["mgmt_ok"] and t1row["via"] == "через g1", f"transit server mgmt {t1row}")
+tv = snap.get("transit_views", [])
+check(len(tv) == 2 and all(v["active"] == ["x2"] for v in tv), f"each transit server sees the exit {tv}")
+check(all(e["beyond"] == ["x2"] for row in chain_rows for e in row["exits"]), "gate rows carry the hop beyond")
 check(not snap["problems"], f"problems {snap['problems']}")
 print(monitor.summarize(snap))
 print(f"OK: {ok} checks")

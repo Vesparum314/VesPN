@@ -15,6 +15,15 @@
   <div class="flash flash-error"><b>Это устройство будет удалено {{ device.retire_at.strftime('%d.%m.%Y') }}.</b> Создайте новое на странице «Мои устройства» и добавьте в приложение его <b>подписку</b>, затем удалите это.</div>
   {% endif %}
 {% endif %}
+{% if live and live.state == 'bad' %}
+  <div class="flash flash-error" role="status"><b>{{ 'Маршрут ' ~ route.name if route and (device.pinned or not device.sub_fetched_at) else 'Маршруты устройства' }} сейчас не {{ 'работает' if route and (device.pinned or not device.sub_fetched_at) else 'работают' }}{{ ' — мы уже чиним' if live.ack }}.</b>
+    {% if device.protocol == 'awg' %}Конфиг AmneziaWG привязан к одному маршруту{% if alt_routes %} — пока можно добавить новое устройство с маршрутом {{ alt_routes|join(', ') }}{% endif %}.
+    {% elif device.pinned %}Устройство работает только через него. Выберите ниже «все мои маршруты» и добавьте в приложение <b>подписку</b> — тогда приложение само переключится на рабочий маршрут.
+    {% elif not device.sub_fetched_at %}Приложение не загружает подписку, а одиночная ссылка ведёт только на этот маршрут. Добавьте в приложение <b>подписку</b> ниже — оно само переключится на рабочий маршрут.
+    {% else %}Подождите — когда маршрут заработает, приложение подключится само.{% endif %}</div>
+{% elif live and live.state == 'warn' %}
+  <div class="flash flash-info">Маршрут {{ route.name if route else '' }} сейчас работает с перебоями{{ ' — мы уже чиним' if live.ack }}. Если не подключается — попробуйте ещё раз через пару минут.</div>
+{% endif %}
 {% if paused %}
   <div class="flash flash-info">Этот протокол на маршруте временно приостановлен — конфиг сохранён и заработает снова после включения, перевыпускать ничего не нужно.</div>
 {% endif %}

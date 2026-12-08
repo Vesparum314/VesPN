@@ -254,6 +254,21 @@ class Node(Base):
     gate_pool_id: Mapped[int | None] = mapped_column(
         ForeignKey("gate_pools.id", ondelete="SET NULL"), nullable=True, index=True
     )
+    # Transit-pool membership (exit servers): the server also forwards the routes
+    # of that transit pool to their server pools — a second role next to its own
+    # server pool (pool_id), on its own ports. `transit_priority` orders the members
+    # of the transit pool (lower = the gates send there first).
+    transit_pool_id: Mapped[int | None] = mapped_column(
+        ForeignKey("transit_pools.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    transit_priority: Mapped[int] = mapped_column(Integer, default=100, server_default="100")
+    # Where the server goes out to the internet, as the internet sees it (asked from
+    # the server itself: Cloudflare's /cdn-cgi/trace). `egress_country` may be set by
+    # hand (`egress_manual`), then the check leaves it alone.
+    egress_ip: Mapped[str] = mapped_column(String(64), default="", server_default="")
+    egress_country: Mapped[str] = mapped_column(String(2), default="", server_default="")
+    egress_manual: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0")
+    egress_checked_at: Mapped["DateTime | None"] = mapped_column(DateTime(timezone=True), nullable=True)
 
     is_active: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
     # True once provisioning has put the fleet public key in the node's
@@ -491,6 +506,30 @@ class GatePool(Base):
         return sorted(self.members, key=lambda n: (n.priority, n.id))
 
 
+class TransitPool(Base):
+    """Servers that forward routes on from the gates to the routes' server pools —
+    the middle link of «пул гейтов → пул транзита → пул выходов». Every member runs
+    the same relay daemon as a gate (health-checked failover across the server
+    pool's members), on the routes' own transit ports only, so a member may also be
+    an ordinary exit of another pool. One transit pool may carry several routes.
+    Members only ever see ciphertext."""
+
+    __tablename__ = "transit_pools"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    name: Mapped[str] = mapped_column(String(64), unique=True)
+    created_at: Mapped["DateTime"] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+    members: Mapped[list["Node"]] = relationship(
+        "Node", primaryjoin="Node.transit_pool_id == TransitPool.id", viewonly=True
+    )
+    routes: Mapped[list["Route"]] = relationship("Route", back_populates="transit_pool", viewonly=True)
+
+    @property
+    def nodes(self) -> list["Node"]:
+        """Members in failover order (lower transit priority first)."""
+        return sorted(self.members, key=lambda n: (n.transit_priority, n.id))
+
+
 class DnsProvider(Base):
     """API access to one DNS zone, used to point a route's client hostname at the
     route's live entry points. The token is stored encrypted, like node secrets."""
@@ -548,14 +587,17 @@ class Route(Base):
     # Going away (its devices are marked «будет удалено»): still serves, but no longer
     # offered for new devices nor taken as a subscription device's home route.
     retiring: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0")
-    # Chain route: gate → exit1 → exit2. Clients enter through the gate pool; the
-    # gates forward (L4) to one of the route's exit1 servers (`transit_links`), which
-    # forwards (L4, own ports — an exit1 keeps serving its own routes untouched) to
-    # exit2 = the route's server pool, which must hold exactly ONE server: it carries
-    # the crypto identity, the accounts and the way out to the internet. Gates and
-    # exit1 servers only ever see ciphertext. `chain_pinned` pins the whole chain to
-    # three concrete servers: the gate `pin_gate_id` and the exit1 `pin_transit_id`.
-    chain: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0")
+    # Through a TRANSIT POOL (a «chain»): gate pool → transit pool → server pool. The
+    # gates forward (L4) the route's transit ports to a member of the transit pool,
+    # which forwards (L4) to a live member of the route's server pool — failover on
+    # both links, nothing decrypted on the way. `chain_pinned` pins it to one gate
+    # (`pin_gate_id`) and one transit member (`pin_transit_id`).
+    transit_pool_id: Mapped[int | None] = mapped_column(
+        ForeignKey("transit_pools.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    # The pre-transit-pool flag (exit1 list in route_transits): read once by the
+    # migration (db._migrate_chains), unused after that.
+    legacy_chain: Mapped[bool] = mapped_column("chain", Boolean, default=False, server_default="0")
     chain_pinned: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0")
     pin_gate_id: Mapped[int | None] = mapped_column(
         ForeignKey("nodes.id", ondelete="SET NULL"), nullable=True
@@ -572,7 +614,8 @@ class Route(Base):
     )
     # Access groups allowed to use this route. Empty = no client may use it.
     groups: Mapped[list["Group"]] = relationship(secondary=route_groups, back_populates="routes")
-    # Chain route: its exit1 servers (with failover priority) and the pinned pair.
+    transit_pool: Mapped["TransitPool | None"] = relationship("TransitPool", back_populates="routes")
+    # legacy exit1 list (see legacy_chain)
     transit_links: Mapped[list["RouteTransit"]] = relationship(
         "RouteTransit", back_populates="route", cascade="all, delete-orphan"
     )
@@ -606,50 +649,56 @@ class Route(Base):
         """Every gate of the gate pool, pinning aside — whose relays to rebuild."""
         return self.gate_pool.gates if self.gate_pool else []
 
-    # --- chain (gate → exit1 → exit2) --------------------------------------
+    # --- through a transit pool (gate → transit → server pool) ---------------
+    @property
+    def chain(self) -> bool:
+        """The route goes through a transit pool."""
+        return self.transit_pool_id is not None
+
     @property
     def transits(self) -> list["Node"]:
-        """exit1 servers of a chain route in failover order (lower priority first)."""
-        links = sorted(self.transit_links, key=lambda l: (l.priority, l.node_id))
-        return [l.node for l in links if l.node is not None]
+        """Transit members that may carry this route, in failover order — every member
+        of the transit pool except one that is also in the route's own server pool (a
+        server can't forward the route to itself)."""
+        tp = self.transit_pool
+        if tp is None:
+            return []
+        own = self.pool_id
+        return [n for n in tp.nodes if own is None or n.pool_id != own]
 
     @property
     def active_transits(self) -> list["Node"]:
-        """exit1 servers the gates may send the chain to: all of them, or the pinned one."""
+        """Transit members the gates send the route to: all of them, or the pinned one."""
         ts = self.transits
         if self.chain_pinned:
             return [n for n in ts if n.id == self.pin_transit_id]
         return ts
 
     @property
-    def exit2(self) -> "Node | None":
-        """The chain's exit2 — the one server of its pool (None unless exactly one)."""
-        members = self.pool.members if self.pool else []
-        return members[0] if len(members) == 1 else None
+    def exits(self) -> list["Node"]:
+        """The route's servers (its server pool) in failover order."""
+        return sorted(self.pool.members, key=lambda n: (n.priority, n.id)) if self.pool else []
 
     @property
     def chain_problem(self) -> str:
-        """Why the chain can't be built ('' = it can, or not a chain)."""
+        """Why the route can't go through its transit pool ('' = it can, or no transit)."""
         if not self.chain:
             return ""
         if self.gate_pool_id is None:
-            return "цепочке нужен пул гейтов"
+            return "маршруту через транзит нужен пул гейтов"
+        if not self.transit_pool.members:
+            return f"в пуле транзита «{self.transit_pool.name}» нет серверов"
         if not self.transits:
-            return "не выбран ни один exit1"
-        n = len(self.pool.members) if self.pool else 0
-        if n == 0:
-            return "не выбран exit2"
-        if n > 1:
-            return f"exit2 — ровно один сервер, а в его пуле их {n}"
-        if self.exit2.id in {t.id for t in self.transits}:
-            return f"«{self.exit2.name}» не может быть одновременно exit1 и exit2"
+            return "все серверы пула транзита — в пуле выходов этого же маршрута"
+        if not self.exits:
+            return "в пуле выходов нет серверов"
         if self.chain_pinned:
             if not self.gates:
                 return "закреплённый гейт не входит в пул гейтов маршрута"
             if not self.active_transits:
-                return "закреплённый exit1 не входит в цепочку"
+                return "закреплённый сервер транзита не входит в пул транзита"
         if any(rp.chain_port is None for rp in self.protos):
-            return "у протокола нет порта на exit1 — выключите и включите его снова"
+            return "у протокола нет порта транзита — выключите и включите его снова"
         return ""
 
     @property
@@ -730,9 +779,9 @@ class Route(Base):
             f"гейты:{self.gate_pool.name} ({len(self.gates)})" if self.gate_pool else "—"
         )
         if self.chain:
-            ex2 = self.exit2
-            return (f"{entry} → exit1: {', '.join(n.name for n in self.active_transits) or '—'}"
-                    f" → exit2: {ex2.name if ex2 else '—'}")
+            tp = self.transit_pool
+            return (f"{entry} → транзит:{tp.name if tp else '—'} ({len(self.active_transits)})"
+                    f" → пул:{self.pool.name if self.pool else '—'} ({len(self.exits)})")
         if self.pool:
             return f"{entry} → пул:{self.pool.name} ({len(self.pool.exits)} exit)"
         return f"{entry} → ?"
@@ -790,10 +839,10 @@ class RouteProto(Base):
     dns_provider_id: Mapped[int | None] = mapped_column(
         ForeignKey("dns_providers.id", ondelete="SET NULL"), nullable=True
     )
-    # Chain routes only: the port exit1 servers listen on for this protocol and
-    # forward to exit2. Unique across all chains (app/chain.py) and kept clear of
-    # every port the servers use themselves, so an exit1 that is a regular exit of
-    # other routes keeps serving them as before.
+    # Routes through a transit pool only: the port the transit servers listen on for
+    # this protocol and forward to the route's server pool. Unique across all such
+    # routes (app/chain.py) and kept clear of every port the servers use themselves,
+    # so a transit server that is an ordinary exit of another pool keeps serving it.
     chain_port: Mapped[int | None] = mapped_column(Integer, nullable=True)
 
     route: Mapped["Route"] = relationship("Route", back_populates="protos")
@@ -813,10 +862,9 @@ class RouteProto(Base):
 
 
 class RouteTransit(Base):
-    """One exit1 server of a chain route. Any exit server will do: one that is
-    already a regular exit of other routes (it keeps serving them — the chain only
-    adds a forward on its own ports) or a free one dedicated to the chain. The gates
-    send the chain to the healthy exit1 with the lowest `priority`."""
+    """LEGACY: an exit1 of a chain from before transit pools. The migration
+    (db._migrate_chains) turns these rows into transit-pool membership; nothing else
+    reads them."""
 
     __tablename__ = "route_transits"
     route_id: Mapped[int] = mapped_column(ForeignKey("routes.id", ondelete="CASCADE"), primary_key=True)
@@ -892,6 +940,8 @@ class Announcement(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     text: Mapped[str] = mapped_column(Text, default="")
     active: Mapped[bool] = mapped_column(Boolean, default=True, server_default="1", index=True)
+    # Shown until then (None = until switched off by hand).
+    expires_at: Mapped["DateTime | None"] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped["DateTime"] = mapped_column(DateTime(timezone=True), server_default=func.now())
     created_by: Mapped[int | None] = mapped_column(
         ForeignKey("users.id", ondelete="SET NULL"), nullable=True
@@ -903,7 +953,13 @@ class Announcement(Base):
 
     def visible_to(self, user) -> bool:
         """A client sees this active announcement if it targets no group (everyone)
-        or shares at least one target group with the user."""
+        or shares at least one target group with the user — until it expires."""
+        if self.expires_at is not None:
+            from datetime import datetime, timezone
+
+            end = self.expires_at if self.expires_at.tzinfo else self.expires_at.replace(tzinfo=timezone.utc)
+            if end <= datetime.now(timezone.utc):
+                return False
         tg = self.groups
         if not tg:
             return True
@@ -1275,3 +1331,52 @@ def _node_gone(mapper, conn, target):  # noqa: ANN001
         .where((Route.pin_gate_id == target.id) | (Route.pin_transit_id == target.id))
         .values(chain_pinned=False, pin_gate_id=None, pin_transit_id=None)
     )
+    # its operations stay in the history under its name, without the id a new server may get
+    conn.execute(JobRun.__table__.update().where(JobRun.node_id == target.id).values(node_id=None))
+
+
+class JobRun(Base):
+    """A finished background operation on a server (app/jobs.py): what, when, how long,
+    how it ended and its steps — the «Последние операции» history and the source of
+    «обычно ~N» for the next run of the same kind. Kept JOB_RUNS_KEEP rows."""
+
+    __tablename__ = "job_runs"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    node_id: Mapped[int | None] = mapped_column(
+        ForeignKey("nodes.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    node_name: Mapped[str] = mapped_column(String(64), default="")
+    kind: Mapped[str] = mapped_column(String(32), default="")
+    state: Mapped[str] = mapped_column(String(16), default=JOB_DONE)  # done | error | stopped
+    message: Mapped[str] = mapped_column(Text, default="")
+    started_at: Mapped["DateTime"] = mapped_column(DateTime(timezone=True))
+    finished_at: Mapped["DateTime"] = mapped_column(DateTime(timezone=True), index=True)
+    steps_json: Mapped[str] = mapped_column(Text, default="[]")  # [{t, sec, state, note}]
+    tail_json: Mapped[str] = mapped_column(Text, default="[]")   # [[hh:mm:ss, line]]
+
+    @property
+    def steps(self) -> list[dict]:
+        try:
+            return json.loads(self.steps_json or "[]")
+        except ValueError:
+            return []
+
+    @property
+    def tail(self) -> list:
+        try:
+            return json.loads(self.tail_json or "[]")
+        except ValueError:
+            return []
+
+    @property
+    def seconds(self) -> int:
+        a, b = self.started_at, self.finished_at
+        if a is None or b is None:
+            return 0
+        if (a.tzinfo is None) != (b.tzinfo is None):
+            a, b = a.replace(tzinfo=None), b.replace(tzinfo=None)
+        return max(0, int((b - a).total_seconds()))
+
+
+JOB_RUNS_KEEP = 300
+JOB_STOPPED = "stopped"

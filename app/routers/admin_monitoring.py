@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from datetime import timedelta, timezone
+
 from fastapi import APIRouter, Depends, Form, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 from sqlalchemy.orm import Session
@@ -26,7 +28,31 @@ def admin_monitor(request: Request, db: Session = Depends(get_db)):
     nodes_all = db.query(Node).order_by(Node.id).all()
     history = [(n, monitor.node_history(db, n.id, limit=12)) for n in nodes_all]
     return render(request, "admin_monitor.html", user=admin,
-                  snap=monitor.get_state(db), tg=appconfig.tg_config(db), history=history)
+                  snap=monitor.get_state(db), tg=appconfig.tg_config(db), history=history,
+                  acks=monitor.acks(db), mutes=monitor.mutes(db))
+
+
+@router.post("/admin/monitor/ack")
+def admin_monitor_ack(request: Request, route_id: int = Form(...), on: str = Form("1"),
+                      db: Session = Depends(get_db)):
+    """«Чиним»: clients of the route see that the outage is known. Cleared by itself
+    once the route works again (monitor._clear_acks)."""
+    if not require_staff(request, db):
+        return RedirectResponse("/", status_code=HTTP_303_SEE_OTHER)
+    monitor.set_ack(db, route_id, on == "1")
+    flash(request, "Клиенты маршрута видят «уже чиним»" if on == "1" else "Отметка «чиним» снята", "success")
+    return RedirectResponse("/admin/monitor", status_code=HTTP_303_SEE_OTHER)
+
+
+@router.post("/admin/monitor/mute")
+def admin_monitor_mute(request: Request, key: str = Form(...), days: int = Form(7),
+                       db: Session = Depends(get_db)):
+    """No Telegram alerts about one card for `days` (0 = remind again)."""
+    if not require_staff(request, db):
+        return RedirectResponse("/", status_code=HTTP_303_SEE_OTHER)
+    monitor.set_mute(db, key.strip()[:64], max(0, min(int(days), 90)))
+    flash(request, f"Без напоминаний {days} дн." if days else "Напоминания возвращены", "success")
+    return RedirectResponse("/admin/monitor", status_code=HTTP_303_SEE_OTHER)
 
 
 @router.get("/admin/journal", response_class=HTMLResponse)
@@ -67,7 +93,14 @@ def admin_speed(request: Request, days: int = 1, db: Session = Depends(get_db)):
     from .. import speed
 
     days = days if days in (1, 7, 30) else 1
+    thr, opts = speed.thresholds(db), speed.thr_options(db)
+    state = speed.thr_state(db)
+    thr_rows = [{"key": speed.thr_key(r, p, e), "route": r, "proto": p, "entry": e,
+                 "stats": speed.week_stats(db, r, p, e), "thr": thr.get(speed.thr_key(r, p, e)),
+                 "alarm": state.get(speed.thr_key(r, p, e))}
+                for r, p, e in speed.targets(db)]
     return render(request, "admin_speed.html", user=user, days=days, cfg=speed.config(db),
+                  thr_rows=thr_rows, thr_opts=opts,
                   ov=speed.overview(db, days), running=speed.running(),
                   heavy_choices=speed.HEAVY_CHOICES, cycle_min=speed.CYCLE_SEC // 60,
                   light_kb=speed.LIGHT_BYTES // 1024, heavy_mb=speed.HEAVY_CAP // 1_000_000,
@@ -97,6 +130,65 @@ def admin_speed_settings(
     else:
         flash(request, "Настройки замеров сохранены", "success")
     return RedirectResponse("/admin/speed", status_code=HTTP_303_SEE_OTHER)
+
+
+def _thr_from_form(db: Session, form) -> tuple[dict, dict]:
+    """Thresholds + options from the «Пороги» form: per target `mbps_<key>` (blank =
+    no threshold), `n_<key>`, `tg_<key>`; `quiet_on`, `quiet`, `repeat_h`, `recovery`."""
+    from .. import speed
+
+    thr = {}
+    for r, p, e in speed.targets(db):
+        k = speed.thr_key(r, p, e)
+        raw = (form.get(f"mbps_{k}") or "").strip().replace(",", ".")
+        try:
+            mbps = float(raw) if raw else 0.0
+        except ValueError:
+            mbps = 0.0
+        if mbps > 0:
+            n = str(form.get(f"n_{k}") or "2")
+            thr[k] = {"mbps": round(mbps, 1), "n": max(1, min(int(n) if n.isdigit() else 2, 10)),
+                      "tg": form.get(f"tg_{k}") == "1"}
+    rep = str(form.get("repeat_h") or "3")
+    opts = {"quiet": (form.get("quiet") or "").strip() if form.get("quiet_on") == "1" else "",
+            "repeat_h": max(1, min(int(rep) if rep.isdigit() else 3, 48)),
+            "recovery": form.get("recovery") == "1"}
+    return thr, opts
+
+
+@router.post("/admin/speed/thresholds")
+async def admin_speed_thresholds(request: Request, db: Session = Depends(get_db)):
+    from .. import speed
+
+    if not require_staff(request, db):
+        return RedirectResponse("/", status_code=HTTP_303_SEE_OTHER)
+    thr, opts = _thr_from_form(db, await request.form())
+    speed.set_thresholds(db, thr, opts)
+    flash(request, f"Пороги сохранены: {len(thr)}" if thr else "Пороги сняты", "success")
+    return RedirectResponse("/admin/speed", status_code=HTTP_303_SEE_OTHER)
+
+
+@router.post("/admin/speed/whatif")
+async def admin_speed_whatif(request: Request, db: Session = Depends(get_db)):
+    """«Если бы пороги стояли неделю назад» for the values in the form (not saved)."""
+    from fastapi.responses import JSONResponse
+
+    from .. import speed
+
+    if not require_staff(request, db):
+        return JSONResponse({}, status_code=403)
+    thr, opts = _thr_from_form(db, await request.form())
+    w = speed.what_if(db, thr, opts)
+    msk = timezone(timedelta(hours=3))
+    return JSONResponse({"sent": w["sent"], "quiet": w["quiet"], "rows": [
+        {"at": r["at"].astimezone(msk).strftime("%d.%m %H:%M"), "label": r["label"],
+         "vals": " → ".join("✕" if v is None else f"{v:g}" for v in r["vals"][:6]),
+         "dur": _dur(r["dur"]) + (" (идёт)" if r["open"] else ""), "quiet": r["quiet"]} for r in w["rows"]]})
+
+
+def _dur(sec: float) -> str:
+    m = int(sec // 60)
+    return f"{m // 60} ч {m % 60} мин" if m >= 60 else f"{m} мин"
 
 
 @router.post("/admin/speed/run")

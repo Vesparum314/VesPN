@@ -124,6 +124,7 @@
           <td data-label="Участников">{{ g.users | length }}</td>
           <td data-label="Маршруты">{% for r in g.routes %}<span class="badge b-ok">{{ r.name }}</span> {% else %}<span class="muted">— доступ не выдан</span>{% endfor %}</td>
           <td data-label="Действия" class="full"><div class="row-actions">
+            <button class="btn btn-ghost btn-sm" type="button" data-rename="group:{{ g.id }}" data-name="{{ g.name }}">Переименовать</button>
             <form method="post" action="/admin/groups/{{ g.id }}/delete" onsubmit="return confirm('Удалить группу «{{ g.name }}»? Доступ по ней пропадёт.')"><button class="btn btn-ghost btn-sm btn-danger">Удалить</button></form>
           </div></td>
         </tr>

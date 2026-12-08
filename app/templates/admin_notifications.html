@@ -41,7 +41,7 @@
         <td data-label="Автор">{{ a.author.username if a.author else '—' }}</td>
         <td data-label="Кому">{% if a.groups %}{% for g in a.groups %}<span class="badge b-exit">{{ g.name }}</span> {% endfor %}{% else %}<span class="muted">всем</span>{% endif %}</td>
         <td data-label="Текст">{{ a.text }}</td>
-        <td data-label="Статус">{% if a.active %}<span class="badge b-ok b-dot">показано</span>{% else %}<span class="badge b-exit">в журнале</span>{% endif %}</td>
+        <td data-label="Статус">{% if a.active and a.expires_at and a.expires_at.replace(tzinfo=None) <= now_naive %}<span class="badge b-exit">срок вышел</span>{% elif a.active %}<span class="badge b-ok b-dot">показано{{ ' до ' ~ a.expires_at.strftime('%d.%m %H:%M') if a.expires_at }}</span>{% else %}<span class="badge b-exit">в журнале</span>{% endif %}</td>
         <td data-label="Действия" class="full"><div class="row-actions">
           <form method="post" action="/admin/notifications/{{ a.id }}/toggle"><button class="btn btn-ghost btn-sm">{{ 'Снять' if a.active else 'Показать' }}</button></form>
           <form method="post" action="/admin/notifications/{{ a.id }}/delete" onsubmit="return confirm('Удалить уведомление из журнала?')"><button class="btn btn-ghost btn-sm btn-danger">Удалить</button></form>

@@ -337,24 +337,28 @@ def provision_pool_exit(db: Session, node: Node, only_missing: bool = False) -> 
         raise NodeOpError(
             "у пула нет гейта: заведите пул гейтов и маршрут (пул→гейты) до раскатки выхода"
             if not chain.chain_routes_to(db, node.pool_id) else
-            "у цепочки нет пути управления к exit2: нужен гейт в пуле гейтов и хотя бы один exit1"
+            "нет пути управления к выходу за транзитом: нужен гейт в пуле гейтов и сервер в пуле транзита"
         )
 
-    from . import naive
+    from . import jobs, naive
 
     if PROTO_NAIVE in protos:
+        jobs.step("Сертификаты NaiveProxy", node)
         # Certificates are issued on the Hub (DNS-01) before touching the server.
         for r in naive.pool_routes(pool):
             naive.ensure_cert(db, r)
 
     info: dict = {}
     installed: list[str] = []
+    jobs.step("SSH и ключ парка", node)
     with connect(node) as n:
         provisioning.install_fleet_key(n, fleetkey.public_line(db))  # key-manage from here on
+        jobs.step("Базовые пакеты", node)
         provisioning.ensure_base(n)  # fresh Debian lacks curl, which the installers need
         _rc, names, _ = n.run("docker ps -a --format '{{.Names}}' 2>/dev/null", timeout=30)
         running = set((names or "").split())
         if PROTO_VLESS in protos and only_missing and node.has_xui:
+            jobs.step("VLESS: проверка inbound", node)
             # Keep 3x-ui and its clients; only make sure the inbound is the pool's.
             provisioning.create_vless_inbound(
                 n, node.xui_path, node.xui_port, node.xui_token, name=node.name,
@@ -365,6 +369,7 @@ def provision_pool_exit(db: Session, node: Node, only_missing: bool = False) -> 
             )
             installed.append(f"VLESS {pool.vless_transport.upper()} (проверен)")
         elif PROTO_VLESS in protos:
+            jobs.step("VLESS: 3x-ui и inbound", node)
             info = provisioning.install_3xui(n)
             provisioning.set_panel_localhost(n)
             provisioning.pin_xray_version(n, settings.xray_version, info["xui_port"])
@@ -377,6 +382,8 @@ def provision_pool_exit(db: Session, node: Node, only_missing: bool = False) -> 
             )
             provisioning.harden_subscription(n)  # no public :2096 sub server
             installed.append(f"VLESS {pool.vless_transport.upper()} :{pool.vless_port}")
+        if PROTO_AWG in protos:
+            jobs.step("AmneziaWG", node)
         awg_differs = ""
         if PROTO_AWG in protos and only_missing and settings.awg_container in running:
             awg_differs = awg_identity_differs(n, pool)
@@ -391,12 +398,17 @@ def provision_pool_exit(db: Session, node: Node, only_missing: bool = False) -> 
             installed.append(f"AmneziaWG {pool.awg_version} UDP :{pool.awg_port}"
                              + (f" (переустановлен — не совпадали: {awg_differs})" if awg_differs else ""))
         if PROTO_NAIVE in protos:
+            jobs.step("NaiveProxy", node)
             if only_missing and naive.CONTAINER in running:
                 naive.sync(n, db, pool)
                 installed.append("NaiveProxy (обновлён)")
             else:
                 res = naive.install(n, db, pool)
                 installed.append(f"NaiveProxy :443 ({', '.join(res['domains'])})")
+        from .nodes import note_egress
+
+        note_egress(db, node, n)  # where it goes out to the internet (flag on «Парк»)
+        jobs.step("Служебное: fail2ban, TG-прокси", node)
         provisioning.disable_fail2ban(n)      # never ban the gate/panel
         try:
             provisioning.install_telegram_proxy(n)  # localhost TG proxy; bot reaches it via gate
@@ -414,19 +426,28 @@ def provision_pool_exit(db: Session, node: Node, only_missing: bool = False) -> 
         node.awg_endpoint_host = node.public_host
     db.commit()
 
+    for line in installed:
+        jobs.note(line, node)
+    jobs.step("Учётки клиентов", node)
     rec = reconcile_exit(db, pool, node)
+    jobs.note(f"учётки: VLESS +{rec.get('vless_added', 0)} −{rec.get('vless_removed', 0)}, "
+              f"AWG +{rec.get('awg_added', 0)} −{rec.get('awg_removed', 0)}" if rec.get("ok")
+              else f"учётки не сверены: {rec.get('error', '?')}", node)
     out = {"installed": installed, "reconcile": rec}
     if was_pending and rec.get("ok"):
+        jobs.step("Релей на гейтах", node)
         out["relay"] = refresh_pool_relays(db, pool)
+        jobs.note(out["relay"], node)
     if chain.routes_via(db, node):
-        # Also an exit1 of chains: (re)install its transit — its own services above
+        jobs.step("Транзит", node)
+        # Also a transit server: (re)install its transit — its own services above
         # are not affected by it.
         try:
             t = provision_transit(db, node)
             out["transit"] = t.get("summary", "")
         except Exception as e:
             log.warning("transit on %s failed: %s", node.name, e)
-            out["transit"] = f"транзит цепочки не поднят: {e}"
+            out["transit"] = f"транзит не поднят: {e}"
     return out
 
 
@@ -435,17 +456,23 @@ def refresh_pool_relays(db: Session, pool: ExitPool) -> str:
     became ready, so the gates start sending clients to it). Returns a short note
     for the job message; a gate that fails is named, the others still get it.
 
-    A chain's exit2 pool needs nothing here: its gates point at the exit1 servers
-    and their transit at exit2 whatever its state (and «Применить» refreshes them)."""
+    A pool behind a transit pool: the transit servers are the ones that send clients
+    to it — they get the new member list instead of the gates."""
     gates: dict[int, Node] = {}
+    transits: dict[int, Node] = {}
     for r in db.query(Route).filter(Route.pool_id == pool.id).all():
         if r.chain:
+            for t in r.transits:
+                transits.setdefault(t.id, t)
             continue
         for g in r.pool_gates:
             gates.setdefault(g.id, g)
-    if not gates:
-        return ""
-    return refresh_gate_relays(db, list(gates.values()))
+    notes = []
+    if gates:
+        notes.append(refresh_gate_relays(db, list(gates.values())))
+    if transits:
+        notes.append(refresh_transits(db, list(transits.values())))
+    return "; ".join(notes)
 
 
 def refresh_gate_relays(db: Session, gates: list[Node]) -> str:
@@ -462,7 +489,7 @@ def refresh_gate_relays(db: Session, gates: list[Node]) -> str:
 
 
 def refresh_transits(db: Session, nodes: list[Node], reassign: bool = True) -> str:
-    """Re-push (or remove, if no chain uses it any more) the transit on exit1 servers."""
+    """Re-push (or remove, if it forwards no route any more) the transit on transit servers."""
     failed = []
     for n in nodes:
         try:
@@ -471,7 +498,7 @@ def refresh_transits(db: Session, nodes: list[Node], reassign: bool = True) -> s
             log.warning("transit refresh on %s failed: %s", n.name, e)
             failed.append(n.name)
     ok = len(nodes) - len(failed)
-    return f"транзит обновлён на exit1: {ok} из {len(nodes)}" + (
+    return f"транзит обновлён: {ok} из {len(nodes)}" + (
         f" (не удалось: {', '.join(failed)})" if failed else "")
 
 
@@ -925,10 +952,16 @@ def provision_gate_relay(db: Session, gate: Node) -> dict:
         raise NodeOpError(f"«{gate.name}» — не gate-сервер")
     if gate.gate_pool_id is None:
         raise NodeOpError(f"гейт «{gate.name}» не входит в пул гейтов")
+    from . import jobs
+
     plan = gate_pool_plan(db, gate.gate_pool_id, gate=gate)
+    jobs.note(relay.plan_summary(plan), gate)
+    jobs.step("SSH и ключ парка", gate)
     with connect(gate) as g:
         provisioning.install_fleet_key(g, fleetkey.public_line(db))  # key-manage from here on
+        jobs.step("Релей: правила и демон", gate)
         info = relay.install(g, plan, allow_empty=True)
+        jobs.step("mtr для замеров скорости", gate)
         provisioning.ensure_mtr(g)  # for the speed monitor's path traces (optional)
     if not gate.key_installed:
         gate.key_installed = True
@@ -936,15 +969,15 @@ def provision_gate_relay(db: Session, gate: Node) -> dict:
     return {"summary": relay.plan_summary(plan), "plan": plan, **info}
 
 
-# --- chain transit on an exit1 ---------------------------------------------
+# --- transit on a transit-pool server ------------------------------------------
 def provision_transit(db: Session, node: Node, reassign: bool = True) -> dict:
-    """Install, refresh or remove the chain transit on exit1 `node` (see
-    app/relay.py): the forward of every chain it is an exit1 of to that chain's
-    exit2, on the chains' own ports. Nothing else on the server is touched, so an
-    exit1 that is a regular exit of other routes keeps serving them.
+    """Install, refresh or remove the transit on `node` (see app/relay.py): the
+    forward of every route of its transit pool to the route's server pool, on the
+    routes' own transit ports. Nothing else on the server is touched, so a transit
+    server that is an ordinary exit of a server pool keeps serving it.
 
-    A chain port some service on the server already listens on is moved to a free
-    one (`reassign`); the gates and the other exit1 servers of that chain are then
+    A transit port some service on the server already listens on is moved to a free
+    one (`reassign`); the gates and the other transit servers of that route are then
     refreshed too, so they follow."""
     from . import relay
 
@@ -954,11 +987,15 @@ def provision_transit(db: Session, node: Node, reassign: bool = True) -> dict:
     except relay.RelayConflict as e:
         raise NodeOpError(str(e)) from None
     moved: list[Route] = []
+    from . import jobs
+
+    jobs.step("SSH", node)
     with connect(node) as n:
         if not plan["dnat"]:
             removed = relay.uninstall_transit(n)
             return {"summary": "транзит снят" if removed else "транзит не нужен", "plan": plan}
         provisioning.install_fleet_key(n, fleetkey.public_line(db))  # key-manage from here on
+        jobs.step("Транзит: свободны ли порты", node)
         if reassign:
             busy = relay.listening_ports(n)
             for r in routes:
@@ -967,6 +1004,7 @@ def provision_transit(db: Session, node: Node, reassign: bool = True) -> dict:
             if moved:
                 db.commit()
                 plan = relay.build_transit_plan(routes, node)
+        jobs.step("Транзит: правила и демон", node)
         try:
             info = relay.install_transit(n, plan)
         except provisioning.ProvisionError as e:
@@ -976,7 +1014,7 @@ def provision_transit(db: Session, node: Node, reassign: bool = True) -> dict:
         db.commit()
     out = {"summary": relay.plan_summary(plan), "plan": plan, **info}
     if moved:
-        # The chain ports moved: the gates and the other exit1 servers must follow.
+        # The transit ports moved: the gates and the other transit servers must follow.
         gates: dict[int, Node] = {}
         others: dict[int, Node] = {}
         for r in moved:
@@ -985,7 +1023,7 @@ def provision_transit(db: Session, node: Node, reassign: bool = True) -> dict:
             for t in r.transits:
                 if t.id != node.id:
                     others.setdefault(t.id, t)
-        notes = [f"порты цепочки перенесены ({', '.join(r.name for r in moved)}) — заняты на сервере"]
+        notes = [f"порты транзита перенесены ({', '.join(r.name for r in moved)}) — заняты на сервере"]
         if gates:
             notes.append(refresh_gate_relays(db, list(gates.values())))
         if others:

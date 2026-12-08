@@ -19,13 +19,14 @@ priority, with hysteresis) and keeps both the nftables table and the HAProxy
 backends pointed only at the live member, so a dead/banned server fails over with
 no client reconfiguration.
 
-Chain routes (gate → exit1 → exit2): the gates forward the route's ports to its
-exit1 servers (group `c<route id>`, failover across them) on the route's own
-chain ports, and each exit1 runs the same daemon as a TRANSIT (vespn-transit:
-own nftables table, own config, ct-marked flows, no HAProxy) forwarding those
-ports to exit2. An exit1 that is a regular exit of other routes keeps serving
-them untouched: the transit only listens on chain ports nothing else uses and
-only ever masquerades its own (marked) flows.
+Routes through a transit pool (gate pool → transit pool → server pool): the gates
+forward the route's transit ports to the transit pool's members (failover across
+them), and every member runs the same daemon as a TRANSIT (vespn-transit: own
+nftables table, own config, ct-marked flows, no HAProxy) forwarding those ports to
+the route's server pool — failover across its ready members, exactly like a gate.
+A transit server that is an ordinary exit of a server pool keeps serving it
+untouched: the transit only listens on transit ports nothing else uses and only
+ever masquerades its own (marked) flows.
 """
 
 from __future__ import annotations
@@ -41,7 +42,7 @@ NAIVE_SERVER_PORT = 443  # NaiveProxy (Caddy) listens on 443 on its servers
 DEFAULT_NAIVE_CLIENT_PORT = 443
 PLAN_VERSION = 2
 
-# The transit on a chain's exit1 (see the module doc).
+# The transit on a transit-pool server (see the module doc).
 TRANSIT_TABLE = "vespn_transit"
 TRANSIT_MARK = 0x56E5  # conntrack mark of the flows the transit forwards
 TRANSIT_DIR = "/etc/vespn-transit"
@@ -84,12 +85,25 @@ def reality_server_names() -> list[str]:
 
 
 def chain_group(route) -> str:
-    """Relay group key of a chain route's exit1 servers (on the gates)."""
+    """Relay group key, on the gates, of the transit servers carrying `route`: shared
+    by every route of the transit pool (`t<pool id>`), or the route's own
+    (`c<route id>`) when it is pinned or can't use every member (one is in its own
+    server pool)."""
+    tp = route.transit_pool
+    if tp is not None and not route.chain_pinned and len(route.transits) == len(tp.members):
+        return f"t{tp.id}"
     return f"c{route.id}"
 
 
+def chain_group_name(route) -> str:
+    """What the daemon calls that group in its log (the monitor reads it back)."""
+    tp = route.transit_pool
+    base = tp.name if tp is not None else "транзит"
+    return base if chain_group(route).startswith("t") else f"{base}/{route.name}"
+
+
 def server_port(route, proto: str) -> int:
-    """The port `proto` listens on on the route's servers (exit2 of a chain)."""
+    """The port `proto` listens on on the route's servers (its server pool)."""
     pool = route.pool
     if proto == "vless":
         return int(pool.vless_port)
@@ -100,7 +114,7 @@ def server_port(route, proto: str) -> int:
 
 def route_services(route) -> list[Service]:
     """What the gate must forward for `route` (a models.Route with its pool). A
-    chain route is forwarded to its exit1 servers, on its chain ports."""
+    route through a transit pool is forwarded to its transit servers, on its transit ports."""
     pool = route.pool
     if pool is None:
         return []
@@ -128,7 +142,7 @@ def route_services(route) -> list[Service]:
 
 
 def chain_served_by(route, gate) -> bool:
-    """Whether `gate` relays the chain route (a pinned chain: only its pinned gate)."""
+    """Whether `gate` relays the route (a pinned one: only its pinned gate)."""
     return gate is None or not route.chain_pinned or route.pin_gate_id == gate.id
 
 
@@ -156,7 +170,7 @@ def build_plan(routes, gate=None, allow_empty: bool = False) -> dict:
     RelayConflict naming the routes that clash and what to change.
 
     `gate` builds the plan of that one gate: a pinned chain is relayed only by its
-    pinned gate. A chain that isn't ready (no exit1, exit2 not a single server…)
+    pinned gate. A route through a transit that isn't ready (empty transit pool…)
     is left out (listed in plan["skipped"]) instead of blocking the other routes.
     `allow_empty`: a plan with nothing to forward is fine (this gate serves only
     chains pinned elsewhere) — the daemon then just keeps its table empty."""
@@ -180,7 +194,7 @@ def build_plan(routes, gate=None, allow_empty: bool = False) -> dict:
         key = chain_group(r) if chain else str(r.pool.id)
         if key not in groups:
             if chain:
-                name, members = f"{r.name}/exit1", list(r.active_transits)
+                name, members = chain_group_name(r), list(r.active_transits)
             else:
                 name = r.pool.name
                 members = sorted(ready_members(r.pool), key=lambda m: (m.priority, m.id))
@@ -256,28 +270,26 @@ def layout(services: list[Service]) -> tuple[list[dict], list[dict]]:
 
 
 def transit_group(route) -> str:
-    """Relay group key of a chain route's exit2 (on its exit1 servers)."""
-    return f"x{route.id}"
+    """Relay group key, on a transit server, of the route's server pool."""
+    return f"x{route.pool_id}"
 
 
 def build_transit_plan(routes, node) -> dict:
-    """The transit config of exit1 `node`: for every chain route it is an exit1 of,
-    each active protocol's chain port → exit2's server port. Only chains with a
-    single-server exit2 (and not `node` itself) count; the rest are skipped. May be
-    empty (then the transit should be removed)."""
+    """The transit config of `node`: for every route it forwards (as a member of the
+    routes' transit pool), each active protocol's transit port → the route's server
+    pool, with failover across the pool's ready members — the same as a gate does.
+    The node itself is never a target. May be empty (then the transit is removed)."""
     groups: dict[str, dict] = {}
     dnat: list[dict] = []
     skipped: list[str] = []
     for r in routes:
         if not getattr(r, "chain", False) or r.pool is None:
             continue
-        ex2 = r.exit2
-        if ex2 is None:
-            skipped.append(f"{r.name}: exit2 — не один сервер")
+        members = [m for m in sorted(ready_members(r.pool), key=lambda m: (m.priority, m.id)) if m.id != node.id]
+        if not members:
+            skipped.append(f"{r.name}: в пуле выходов нет других серверов")
             continue
-        if ex2.id == node.id:
-            skipped.append(f"{r.name}: этот сервер — exit2 маршрута")
-            continue
+        key = transit_group(r)
         tcp_ports: list[int] = []
         rows = []
         for proto in r.active_protocols:
@@ -286,22 +298,24 @@ def build_transit_plan(routes, node) -> dict:
                 continue
             p = "udp" if proto == "awg" else "tcp"
             to = server_port(r, proto)
-            rows.append({"proto": p, "port": int(rp.chain_port), "group": transit_group(r), "to_port": to})
+            rows.append({"proto": p, "port": int(rp.chain_port), "group": key, "to_port": to})
             if p == "tcp":
                 tcp_ports.append(to)
         if not rows:
             continue
         dnat.extend(rows)
-        groups[transit_group(r)] = {
-            "name": f"{r.name}/exit2",
-            "exits": [ex2.public_host],
-            "probe_port": tcp_ports[0] if tcp_ports else int(ex2.ssh_port or 22),
-        }
+        g = groups.setdefault(key, {"name": r.pool.name, "exits": [m.public_host for m in members],
+                                    "probe_tcp": []})
+        g["probe_tcp"] += [t for t in tcp_ports if t not in g["probe_tcp"]]
+        g.setdefault("ssh", int(members[0].ssh_port or 22))
+    for g in groups.values():
+        g["probe_port"] = g["probe_tcp"][0] if g["probe_tcp"] else g["ssh"]
+        del g["probe_tcp"], g["ssh"]
     seen: dict[tuple[str, int], str] = {}
     for d in dnat:
         k = (d["proto"], d["port"])
         if k in seen and seen[k] != d["group"]:
-            raise RelayConflict(f"порт {d['proto']}/{d['port']} на exit1 нужен двум цепочкам")
+            raise RelayConflict(f"порт {d['proto']}/{d['port']} на транзите нужен двум маршрутам")
         seen[k] = d["group"]
     return {
         "version": PLAN_VERSION, "interval": 5, "groups": groups, "dnat": dnat, "sni": [],
@@ -331,7 +345,7 @@ def plan_summary(plan: dict) -> str:
 
 
 # --------------------------------------------------------------------------
-# The daemon (runs on the gate, and on exit1 as the chain transit). Its code is
+# The daemon (runs on the gate, and on transit servers as the transit). Its code is
 # app/remote/relay_daemon.py, shipped to the host as text: stdlib only, it runs on
 # the host's own python3.
 # --------------------------------------------------------------------------
@@ -352,10 +366,10 @@ RestartSec=3
 WantedBy=multi-user.target
 """
 
-# The transit on a chain's exit1 (same daemon, its own config/table/mark). Ordered
+# The transit on a transit-pool server (same daemon, its own config/table/mark). Ordered
 # after Docker so its FORWARD rule lands after Docker set the chain up.
 TRANSIT_SERVICE = f"""[Unit]
-Description=VesPN chain transit (exit1 -> exit2: health-checked nftables DNAT on chain ports only)
+Description=VesPN transit (transit pool -> server pool: health-checked nftables DNAT on transit ports only)
 After=network-online.target docker.service
 Wants=network-online.target
 
@@ -434,10 +448,10 @@ def install(node: SSHNode, plan: dict, allow_empty: bool = False) -> dict:
 
 
 # --------------------------------------------------------------------------
-# The transit on a chain's exit1
+# The transit on a transit-pool server
 # --------------------------------------------------------------------------
 def listening_ports(node: SSHNode) -> set[tuple[str, int]]:
-    """(proto, port) of every socket listening on the server (`ss`), so a chain
+    """(proto, port) of every socket listening on the server (`ss`), so a transit
     port never shadows one of its own services."""
     rc, out, _ = node.run("ss -Hlntu 2>/dev/null", timeout=20)
     busy: set[tuple[str, int]] = set()
@@ -454,7 +468,7 @@ def listening_ports(node: SSHNode) -> set[tuple[str, int]]:
 
 
 def install_transit(node: SSHNode, plan: dict) -> dict:
-    """Set exit1 up as the transit of its chains (see the module doc). Touches
+    """Set the server up as a transit (see the module doc). Touches
     nothing the server already runs: its own table, unit and config, and a FORWARD
     accept for its own marked flows only. Refuses ports a local service listens on.
     Idempotent — re-running pushes the new plan and restarts the transit."""
@@ -469,7 +483,7 @@ def install_transit(node: SSHNode, plan: dict) -> dict:
            "command -v python3 >/dev/null 2>&1 || (apt-get update && apt-get install -y python3) >/dev/null 2>&1; " \
            "command -v conntrack >/dev/null 2>&1 || (apt-get update && apt-get install -y conntrack) >/dev/null 2>&1; "
     node.run(pkgs + "true", timeout=600)
-    disable_fail2ban(node)  # must never ban the gates in front of it or exit2
+    disable_fail2ban(node)  # must never ban the gates in front of it or the servers behind
     _put_file(node, "/etc/sysctl.d/99-vespn-transit.conf", "net.ipv4.ip_forward=1\n")
     node.run("sysctl -w net.ipv4.ip_forward=1 >/dev/null 2>&1", timeout=20)
     node.run(f"mkdir -p {TRANSIT_DIR}", timeout=20)
@@ -484,14 +498,14 @@ def install_transit(node: SSHNode, plan: dict) -> dict:
     )
     if rc != 0:
         raise ProvisionError(f"transit setup failed:\n{(err or out)[-700:]}")
-    node.run("sleep 6", timeout=15)  # two probe rounds → exit2 comes up, rules applied
+    node.run("sleep 6", timeout=15)  # two probe rounds → the servers come up, rules applied
     _rc, status, _ = node.run(f"systemctl is-active {TRANSIT_UNIT}.service 2>&1", timeout=15)
     _rc, rules, _ = node.run(f"nft list table ip {TRANSIT_TABLE} 2>&1", timeout=20)
     return {"daemon": status.strip(), "rules": rules.strip()}
 
 
 def uninstall_transit(node: SSHNode) -> bool:
-    """Remove the transit (the server is no longer an exit1 of any chain). Leaves
+    """Remove the transit (the server forwards no route any more). Leaves
     ip_forward on — other services (Docker) may rely on it. True if it was there."""
     rc, _, _ = node.run(f"test -e /etc/systemd/system/{TRANSIT_UNIT}.service || test -e {TRANSIT_CONF}",
                         timeout=15)

@@ -12,6 +12,12 @@
   <div class="flash flash-info">Вам пока не доступен ни один маршрут — попросите администратора выдать доступ (добавить вас в группу с маршрутом).</div>
 {% endif %}
 
+{% for o in outages %}
+  <div class="flash flash-error" role="status"><b>Маршрут {{ o.route }} сейчас не работает{{ ' — мы уже чиним' if o.ack }}.</b>
+    {{ 'Устройство' if o.devices|length == 1 else 'Устройства' }} «{{ o.devices|join('», «') }}» {{ 'подключено' if o.devices|length == 1 else 'подключены' }} только к нему{% if o.alt %}: пока можно добавить новое устройство с маршрутом {{ o.alt|join(', ') }}{% endif %}.
+    Устройства на подписке переключатся сами.</div>
+{% endfor %}
+
 {% if cards %}
 <div class="grid devs">
   {% for c in cards %}{% set d = c.d %}
@@ -21,6 +27,7 @@
     {% if not c.access %}<div class="dev-flag bad">Нет доступа к маршруту</div>
     {% elif d.pinned %}<div class="dev-mode"><span class="ico">→</span>{{ 'Маршрут' if d.protocol == 'awg' else 'Один маршрут' }}: {{ d.route.name }}</div>
     {% else %}{% set n = c.routes|length %}<div class="dev-mode"><span class="ico">⟳</span>Подписка · {{ n }} {{ 'маршрут' if n % 10 == 1 and n % 100 != 11 else ('маршрута' if n % 10 in (2, 3, 4) and n % 100 not in (12, 13, 14) else 'маршрутов') }}</div>{% endif %}
+    {% if c.live and c.access and not d.retire_at %}<div class="dev-st {{ 'dev-flag bad' if c.live.state == 'bad' else '' }}"><span class="sdot {{ 'warn' if c.live.state == 'ok' and 'доступно' in c.live.text else c.live.state }}"></span>{{ c.live.text }}</div>{% endif %}
     <div class="dev-actions">
       <a class="btn btn-primary btn-sm" href="/devices/{{ d.id }}">Получить конфиг</a>
       <form method="post" action="/devices/{{ d.id }}/delete" onsubmit="return confirm('Удалить устройство «{{ d.name }}»?')"><button class="del" type="submit">удалить</button></form>
@@ -148,6 +155,7 @@
   var f = document.getElementById('add-device');
   if (!f) return;
   var ROUTES = {{ by_proto|tojson }}, IDS = {{ route_ids|tojson }}, DESC = {{ desc|tojson }};
+  var ST = {{ route_states|tojson }}, NOTE = {bad: "сейчас не работает", warn: "с перебоями"};
   var APPS = {};
   {{ apps|tojson }}.forEach(function(a){ var l = APPS[a.protocol] = APPS[a.protocol] || []; if (l.indexOf(a.name) < 0) l.push(a.name); });
   var one = document.getElementById('one'), sel = document.getElementById('route'), desc = document.getElementById('desc');
@@ -156,8 +164,9 @@
     var p = f.querySelector('input[name=protocol]:checked').value, list = ROUTES[p] || [], awg = p === 'awg';
     var keep = sel.value;
     desc.innerHTML = esc(DESC[p] || '') + (APPS[p] ? ' <span class="apps-hint">· ' + esc(APPS[p].join(', ')) + '</span>' : '');
-    document.getElementById('c-list').innerHTML = list.map(function(n){ return '<b>' + esc(n) + '</b>'; }).join(', ');
-    sel.innerHTML = list.map(function(n){ return '<option value="' + IDS[n] + '">' + esc(n) + '</option>'; }).join('');
+    document.getElementById('c-list').innerHTML = list.map(function(n){ return '<b>' + esc(n) + '</b>' + (NOTE[ST[n]] ? ' <span class="' + (ST[n] === "bad" ? "c-bad" : "c-warn") + '">(' + NOTE[ST[n]] + ')</span>' : ''); }).join(', ');
+    sel.innerHTML = list.slice().sort(function(a, b){ return (ST[a] === "bad") - (ST[b] === "bad"); })
+      .map(function(n){ return '<option value="' + IDS[n] + '">' + esc(n) + (NOTE[ST[n]] ? ' — ' + NOTE[ST[n]] : '') + '</option>'; }).join('');
     if (keep && sel.querySelector('option[value="' + keep + '"]')) sel.value = keep;
     var pick = awg || one.checked;
     document.getElementById('c-sub').hidden = pick;

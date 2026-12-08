@@ -6,7 +6,7 @@ member of each pool (active/standby): nftables DNAT for single-target ports, an
 HAProxy (TCP mode, SNI routing, never terminates TLS) for TCP ports shared by
 several TLS routes. The gate forwards ciphertext only; it never decrypts.
 
-The same daemon runs on a chain route's exit1 as the transit to exit2, with its
+The same daemon runs on transit-pool servers as the transit to a server pool, with its
 own config (path in argv[1]) naming its own nftables table, a conntrack mark for
 its flows (only those are masqueraded and let through a FORWARD policy DROP, e.g.
 Docker's) and no HAProxy — so the server's own services are left alone."""

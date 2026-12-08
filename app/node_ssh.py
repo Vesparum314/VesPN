@@ -195,7 +195,7 @@ class SSHNode:
                  jump: "NodeCredentials | list[NodeCredentials] | None" = None):
         self.creds = creds
         # Optional SSH jump host(s) to tunnel through, outermost first: a gate, or for
-        # a chain's exit2 the gate and then an exit1 (Hub → gate → exit1 → exit2).
+        # a server behind a transit pool the gate and then a transit server (Hub → gate → transit → server).
         if isinstance(jump, (list, tuple)):
             self.jumps: list[NodeCredentials] = [j for j in jump if j is not None]
         else:

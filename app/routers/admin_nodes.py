@@ -136,7 +136,7 @@ def admin_provision_node(request: Request, node_id: int, db: Session = Depends(g
                         + (f"; {info['relay']}" if info.get("relay") else "")
                         + (f"; {info['transit']}" if info.get("transit") else ""))
             if chain_ops.routes_via(db, node):
-                # exit1 used only by chains: all it needs is the transit.
+                # only a transit server (no server pool): all it needs is the transit.
                 return transit_message(pool_ops.provision_transit(db, node))
             info = node_ops.provision_node(db, node)
             return (f"Развёрнута: 3x-ui (порт {info['xui_port']}) + "
@@ -206,23 +206,84 @@ def admin_delete_node(request: Request, node_id: int, db: Session = Depends(get_
     node = db.get(Node, node_id)
     if node:
         host, port = node.ssh_host, node.ssh_port
-        # Chains it is part of lose it (models._node_gone); once it's gone, their
-        # gates and remaining exit1 servers are rebuilt, so nothing is sent its way.
+        # Routes it carries as a transit server or is pinned in: their gates rebuild the
+        # relay once it's gone; routes whose server pool behind a transit it is in: their
+        # transit servers stop sending there. (Pins go in models._node_gone.)
         chains = chain_ops.chains_touching(db, node)
-        routes = chains["via"] + [r for r in chains["exit2"] if r not in chains["via"]]
-        gate_pool_ids = {r.gate_pool_id for r in routes if r.gate_pool_id}
-        transit_ids = {t.id for r in chains["exit2"] for t in r.transits if t.id != node.id}
-        names = ", ".join(f"«{r.name}»" for r in routes)
+        gate_pool_ids = {r.gate_pool_id for r in chains["via"] if r.gate_pool_id}
+        transit_ids = {t.id for r in chains["exits"] for t in r.transits if t.id != node.id}
+        names = ", ".join(f"«{r.name}»" for r in chains["via"])
         db.delete(node)
         db.commit()
         # a server added again at this address later is a new machine — new key
         if not db.query(Node.id).filter_by(ssh_host=host, ssh_port=port).first():
             forget_host_key(host, port)
-        flash(request, "Нода удалена" + (f"; убрана из цепочек {names}" if names else ""), "success")
+        flash(request, "Нода удалена" + (f"; маршруты {names} больше не идут через неё" if names else ""), "success")
         for gp in db.query(GatePool).filter(GatePool.id.in_(gate_pool_ids)).order_by(GatePool.id):
             start_relay_jobs(request, db, list(gp.gates), gp.name)
         if transit_ids:
             start_transit_jobs(request, db, db.query(Node).filter(Node.id.in_(transit_ids)).order_by(Node.id).all())
+    return RedirectResponse("/admin/park", status_code=HTTP_303_SEE_OTHER)
+
+
+def reorder(items: list, item, direction: str, attr: str = "priority") -> bool:
+    """Move `item` one place up/down in `items` (objects with `attr`, the priority),
+    renumbering 10, 20, 30… so the order is explicit. False if it can't move."""
+    items = sorted(items, key=lambda x: (getattr(x, attr), getattr(x, "id", None) or getattr(x, "node_id", 0)))
+    i = items.index(item)
+    j = i - 1 if direction == "up" else i + 1
+    if not 0 <= j < len(items):
+        return False
+    items[i], items[j] = items[j], items[i]
+    for k, x in enumerate(items):
+        setattr(x, attr, (k + 1) * 10)
+    return True
+
+
+@router.post("/admin/nodes/{node_id}/move")
+def admin_move_node(request: Request, node_id: int, dir: str = Form("up"), role: str = Form(""),
+                    db: Session = Depends(get_db)):
+    """«▲/▼»: the order of an exit in its pool (main, reserve 1, …), of a gate in its
+    gate pool (which one the panel manages exits through first) or — role=transit —
+    of a server in its transit pool. The new order reaches the servers in front
+    (gates, or the transit servers for a pool behind a transit) right away."""
+    from ..models import Route
+
+    if not require_staff(request, db):
+        return RedirectResponse("/", status_code=HTTP_303_SEE_OTHER)
+    node = db.get(Node, node_id)
+    if node is None:
+        return RedirectResponse("/admin/park", status_code=HTTP_303_SEE_OTHER)
+    attr = "priority"
+    if role == "transit" and node.transit_pool_id:
+        sib, attr = db.query(Node).filter(Node.transit_pool_id == node.transit_pool_id).all(), "transit_priority"
+    elif node.role == ROLE_EXIT and node.pool_id:
+        sib = db.query(Node).filter(Node.pool_id == node.pool_id).all()
+    elif node.role != ROLE_EXIT and node.gate_pool_id:
+        sib = db.query(Node).filter(Node.gate_pool_id == node.gate_pool_id).all()
+    else:
+        return RedirectResponse("/admin/park", status_code=HTTP_303_SEE_OTHER)
+    if not reorder(sib, node, dir, attr):
+        return RedirectResponse("/admin/park", status_code=HTTP_303_SEE_OTHER)
+    db.commit()
+    order = ", ".join(n.name for n in sorted(sib, key=lambda n: getattr(n, attr)))
+    flash(request, f"Порядок: {order}", "success")
+    if attr == "transit_priority":
+        gps: dict[int, Route] = {}
+        for r in db.query(Route).filter(Route.transit_pool_id == node.transit_pool_id):
+            if r.gate_pool_id and not pool_ops.gate_pool_problem(db, r.gate_pool_id):
+                gps.setdefault(r.gate_pool_id, r)
+        for r in gps.values():
+            start_relay_jobs(request, db, r.pool_gates, r.gate_pool.name)
+    elif node.role == ROLE_EXIT:
+        transits: dict[int, Node] = {}
+        for r in db.query(Route).filter(Route.pool_id == node.pool_id, Route.gate_pool_id.isnot(None)):
+            if r.chain:
+                transits.update({t.id: t for t in r.transits})
+            elif not pool_ops.gate_pool_problem(db, r.gate_pool_id):
+                start_relay_jobs(request, db, r.pool_gates, r.gate_pool.name)
+        if transits:
+            start_transit_jobs(request, db, list(transits.values()))
     return RedirectResponse("/admin/park", status_code=HTTP_303_SEE_OTHER)
 
 
