@@ -871,15 +871,24 @@ def route_states(snap: dict | None) -> dict[int, str]:
     return out
 
 
-def client_states(db: Session, max_age_h: int = 3) -> dict[int, str]:
-    """route_states of a FRESH check only — clients are better told nothing than
-    something hours old. `acked` routes («чиним») get the state 'bad_ack'/'warn_ack'."""
+def fresh_state(db: Session, max_age_h: int = 3) -> dict | None:
+    """The last snapshot if it is FRESH, else None — clients are better told nothing
+    than something hours old."""
     snap = get_state(db)
     try:
         at = datetime.fromisoformat((snap or {}).get("at", ""))
     except ValueError:
-        return {}
+        return None
     if (datetime.now(timezone.utc) - at).total_seconds() > max_age_h * 3600:
+        return None
+    return snap
+
+
+def client_states(db: Session, max_age_h: int = 3) -> dict[int, str]:
+    """route_states of a FRESH check only (`fresh_state`). `acked` routes («чиним»)
+    get the state 'bad_ack'/'warn_ack'."""
+    snap = fresh_state(db, max_age_h)
+    if snap is None:
         return {}
     st = route_states(snap)
     for rid in acks(db):

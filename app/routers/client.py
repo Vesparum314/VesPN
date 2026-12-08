@@ -12,6 +12,7 @@ from ..config import settings
 from ..db import get_db
 from ..security import current_user
 from ..web import flash, log, qr_data_uri, render
+from .. import park
 from .. import pool as pool_ops
 from .. import subscription as sub_ops
 from ..models import (
@@ -38,10 +39,20 @@ def dashboard(request: Request, db: Session = Depends(get_db)):
     for d in user.devices:
         rs = pool_ops.device_routes(db, d, acc)
         cards.append({"d": d, "routes": rs, "access": bool(rs), "live": device_live(d, rs, states)})
+    # «Карта маршрутов»: every route the user may use, with the devices on each
+    mine = [r for r in pool_ops.accessible_routes(db, user) if r.pool is not None]
+    devs: dict[int, list[str]] = {}
+    for c in cards:
+        for r in c["routes"]:
+            devs.setdefault(r.id, []).append(c["d"].name)
+    cmap = park.client_map(mine, monitor.fresh_state(db), states, devs)
+    idx = {r.id: i for i, r in enumerate(mine)}
+    for c in cards:
+        c["map"] = [idx[r.id] for r in c["routes"] if r.id in idx]
     return render(
         request, "dashboard.html",
         user=user, cards=cards, protocols=PROTOCOLS, protocol_labels=PROTOCOL_LABELS,
-        outages=_outages(cards, states, by_proto), route_states={
+        outages=_outages(cards, states, by_proto), cmap=cmap, route_states={
             r.name: states.get(r.id, "ok").split("_")[0] for rs in by_proto.values() for r in rs},
         service_ready=bool(by_proto), by_proto={p: [r.name for r in rs] for p, rs in by_proto.items()},
         route_ids={r.name: r.id for rs in by_proto.values() for r in rs},

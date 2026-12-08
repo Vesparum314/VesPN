@@ -43,10 +43,10 @@ templates.env.globals["theme_css"] = bool(THEME_STATIC and (THEME_STATIC / "them
 
 
 def _asset_version() -> str:
-    """Cache-busting token for CSS: the newest mtime of the stylesheet(s), read at
+    """Cache-busting token for CSS/JS: the newest mtime of the stylesheet(s) and scheme.js, read at
     startup. A deploy (or a theme `restart`) changes it, so the browser/Cloudflare
     fetch the fresh file instead of showing a stale one."""
-    paths = [BASE_DIR / "static" / "style.css"]
+    paths = [BASE_DIR / "static" / "style.css", BASE_DIR / "static" / "scheme.js"]
     if THEME_STATIC:
         paths.append(THEME_STATIC / "theme.css")
     try:

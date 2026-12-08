@@ -267,25 +267,8 @@
   </div>
 
   <div id="schemeview" hidden>
-    {% macro spool(p) %}
-    <div class="spool{{ ' unused' if not p.used }}" data-pool="{{ p.key }}">
-      <h3>{{ p.name }}<span class="n">{{ p.servers|length }} серв.</span></h3>
-      {% for s in p.servers %}
-      <div class="ssrv" data-srv="{{ p.key }}/{{ s.id }}"><span class="sdot {{ s.dot }}"></span>
-        <span class="nm2">{{ s.name }}<small>{{ s.ip }}{% if s.egress %} → выход {{ s.egress }}{% endif %}</small></span>
-        {% if s.also %}<span class="also">{{ s.also }}</span>{% endif %}
-        {% if s.cc %}<span class="flag" title="выходит в интернет: {{ s.cc|upper }}"><img src="/static/flags/{{ s.cc }}.svg" alt="" width="18" height="13" onerror="this.remove()">{{ s.cc|upper }}</span>{% endif %}
-      </div>
-      {% else %}<div class="ssrv muted">пусто</div>{% endfor %}
-    </div>
-    {% endmacro %}
     <div class="smap">
-      <div class="sstage{{ ' notransit' if not scheme.transits }}" id="sstage">
-        <svg id="swires" aria-hidden="true"></svg>
-        <div class="scol" id="sc-g"><div class="scolh">Пулы гейтов<small>вход, RU</small></div>{% for p in scheme.gates %}{{ spool(p) }}{% endfor %}</div>
-        {% if scheme.transits %}<div class="scol" id="sc-t"><div class="scolh">Пулы транзита<small>пересылка, не расшифровывают</small></div>{% for p in scheme.transits %}{{ spool(p) }}{% endfor %}</div>{% endif %}
-        <div class="scol" id="sc-e"><div class="scolh">Пулы выходов<small>выход в интернет</small></div>{% for p in scheme.exits %}{{ spool(p) }}{% endfor %}</div>
-      </div>
+      <div class="sstage" id="sstage"></div>
       <div>
         <div class="scolh plain">Маршруты</div>
         <div class="slegend">
@@ -295,7 +278,7 @@
             <b>{{ r.name }}{% if r.path|length > 2 %} <span class="badge b-chain">через транзит</span>{% endif %}</b>
             <span class="st {{ 'c-bad' if r.sev == 'bad' else ('c-warn' if r.sev == 'warn' else ('c-mut' if r.sev == 'off' else 'c-ok')) }}">{{ r.word }}</span>
             <span class="pp">{% for pr in r.protos %}<span class="pill {{ pr }}">{{ protocol_labels[pr] }}</span>{% endfor %}</span>
-            <span class="via">{{ 'напрямую → ' if r.direct }}{% for k in r.path %}{{ (scheme.gates + scheme.transits + scheme.exits)|selectattr('key', 'equalto', k)|map(attribute='name')|first }}{{ ' → ' if not loop.last }}{% endfor %}</span>
+            <span class="via">{{ 'напрямую → ' if r.direct }}{% for k in r.path %}{{ scheme.names[k] }}{{ ' → ' if not loop.last }}{% endfor %}</span>
           </button>
           {% else %}<div class="muted">Маршрутов нет.</div>{% endfor %}
         </div>
@@ -305,10 +288,11 @@
       <span><i></i>работает</span>
       <span><i style="border-top-style:dashed;border-color:var(--bad)"></i>участок не работает — <b class="c-bad">✕</b> где обрыв</span>
       <span><i style="border-top-style:dotted"></i>на паузе</span>
-      <span>нитка — от каждого гейта отдельно</span>
+      <span>тонкие нитки у пула гейтов — по одной от каждого гейта</span>
+      <span><span class="also-key">сейчас</span> — трафик идёт через этот сервер</span>
     </div>
     <div class="sinfo" id="sinfo">Наведите на маршрут или пул.</div>
-    <script type="application/json" id="scheme-data">{{ scheme.routes|tojson }}</script>
+    <script type="application/json" id="scheme-data">{{ {'cols': scheme.cols, 'routes': scheme.routes}|tojson }}</script>
   </div>
 </section>
 
@@ -808,6 +792,7 @@
 {% endblock %}
 
 {% block scripts %}
+<script src="/static/scheme.js?v={{ asset_v }}"></script>
 <script>
 function addServer(role, poolId, title){
   var d=document.getElementById('dlg-server');
@@ -850,85 +835,34 @@ function addServer(role, poolId, title){
 
   /* list / scheme — the scheme: pools in columns, routes as coloured lines, one strand
      per entry gate (dashed with ✕ where the last check saw it broken). */
-  var stage = document.getElementById('sstage'), svg = document.getElementById('swires');
-  var SR = JSON.parse((document.getElementById('scheme-data') || {}).textContent || '[]');
-  var sinfo = document.getElementById('sinfo');
-  function box(k){ return stage && stage.querySelector('[data-pool="' + k + '"]'); }
-  function curve(x1, y1, x2, y2){ var m = (x1 + x2) / 2; return 'M' + x1 + ',' + y1 + ' C' + m + ',' + y1 + ' ' + m + ',' + y2 + ' ' + x2 + ',' + y2; }
-  function place(){
-    // a transit pool stands level with the exit pool its routes go to (direct routes pass it by)
-    var col = document.getElementById('sc-t'); if (!col) return;
-    var ct = col.getBoundingClientRect().top, used = {};
-    col.querySelectorAll('.spool').forEach(function(b){ b.style.top = ''; });
-    var y = col.querySelector('.scolh').offsetHeight + 14;
-    col.querySelectorAll('.spool').forEach(function(b){
-      var r = SR.filter(function(r){ return r.path.indexOf(b.getAttribute('data-pool')) >= 0; })[0];
-      var t = y;
-      if (r) { var e = box(r.path[r.path.length - 1]); if (e) t = Math.max(y, e.getBoundingClientRect().top - ct); }
-      b.style.top = t + 'px'; y = t + b.offsetHeight + 14; used[b] = 1;
-    });
-    col.style.minHeight = y + 'px';
-  }
+  var stage = document.getElementById('sstage'), sinfo = document.getElementById('sinfo');
+  var SD = JSON.parse((document.getElementById('scheme-data') || {}).textContent || '{"cols":[],"routes":[]}'), SR = SD.routes;
+  var map = null;
   function draw(){
     if (!stage || stage.offsetParent === null) return;
-    place();
-    var o = stage.getBoundingClientRect(), out = [], slots = {};
-    SR.forEach(function(r){ r.path.forEach(function(p){ (slots[p] = slots[p] || []).push(r.name); }); });
-    function ly(k, name){ var b = box(k).getBoundingClientRect(), n = slots[k].length, i = slots[k].indexOf(name);
-      return b.top - o.top + 26 + (b.height - 34) * (n === 1 ? .5 : i / (n - 1)); }
-    SR.forEach(function(r, i){
-      var cls = function(broken){ return 'rw' + (broken ? ' bad' : '') + (r.paused || r.sev === 'off' ? ' pause' : ''); };
-      if (!r.path.length || r.path.some(function(k){ return !box(k); })) return;
-      if (r.direct) {  // no gate: a stub from the left into its exit pool
-        var eb = box(r.path[0]).getBoundingClientRect();
-        out.push('<path class="' + cls(r.sev === 'bad') + '" data-r="' + i + '" stroke="' + r.color + '" d="M' + (eb.left - o.left - 60) + ',' + ly(r.path[0], r.name) + ' L' + (eb.left - o.left) + ',' + ly(r.path[0], r.name) + '"/>');
-        return;
-      }
-      var next = box(r.path[1]).getBoundingClientRect(), x2 = next.left - o.left, y2 = ly(r.path[1], r.name);
-      r.strands.forEach(function(s){
-        var row = stage.querySelector('[data-srv="' + r.path[0] + '/' + s.gate + '"]'); if (!row) return;
-        var rb = row.getBoundingClientRect(), x1 = rb.right - o.left, y1 = rb.top - o.top + rb.height / 2 + (i % 3 - 1) * 3;
-        out.push('<path class="' + cls(s.broken) + '" data-r="' + i + '" stroke="' + r.color + '" d="' + curve(x1, y1, x2, y2) + '"/>');
-        if (s.broken) out.push('<text class="xmark" data-r="' + i + '" x="' + ((x1 + x2) / 2 - 5) + '" y="' + ((y1 + y2) / 2 + 4) + '">✕</text>');
-      });
-      for (var h = 1; h < r.path.length - 1; h++) {
-        var a = box(r.path[h]).getBoundingClientRect(), b = box(r.path[h + 1]).getBoundingClientRect();
-        var xa = a.right - o.left, ya = ly(r.path[h], r.name), xb = b.left - o.left, yb = ly(r.path[h + 1], r.name);
-        out.push('<path class="' + cls(r.tail_broken) + '" data-r="' + i + '" stroke="' + r.color + '" d="' + curve(xa, ya, xb, yb) + '"/>');
-        if (r.tail_broken) out.push('<text class="xmark" data-r="' + i + '" x="' + ((xa + xb) / 2 - 5) + '" y="' + ((ya + yb) / 2 + 4) + '">✕</text>');
-      }
-    });
-    svg.innerHTML = out.join('');
+    if (!map) map = SchemeMap(stage, SD, {onPool: focusPool});  // built when first shown: it measures the page
+    else map.draw();
+  }
+  function markLegend(idx){
+    document.querySelectorAll('.slr').forEach(function(x){ x.classList.toggle('hl', idx.indexOf(+x.getAttribute('data-r')) >= 0); });
   }
   function focusRoute(i){
-    if (!stage) return;
-    stage.classList.toggle('dim', i != null);
-    stage.querySelectorAll('.hl').forEach(function(x){ x.classList.remove('hl'); });
-    document.querySelectorAll('.slr').forEach(function(x){ x.classList.toggle('hl', i != null && +x.getAttribute('data-r') === i); });
+    if (!map) return;
+    map.focus(i == null ? [] : [i]);
+    markLegend(i == null ? [] : [i]);
     if (i == null) { sinfo.textContent = 'Наведите на маршрут или пул.'; return; }
     var r = SR[i];
-    svg.querySelectorAll('[data-r="' + i + '"]').forEach(function(w){ w.classList.add('hl'); });
-    r.path.forEach(function(k){ var b = box(k); if (b) b.classList.add('hl'); });
-    sinfo.innerHTML = '<b>' + r.name + '</b>: ' + document.querySelector('.slr[data-r="' + i + '"] .via').textContent + ' · ' + r.word;
+    sinfo.innerHTML = '<b>' + esc(r.name) + '</b>: ' + esc(document.querySelector('.slr[data-r="' + i + '"] .via').textContent) + ' · ' + esc(r.word);
   }
-  function focusPool(k){
-    var idx = SR.map(function(r, i){ return r.path.indexOf(k) >= 0 ? i : -1; }).filter(function(i){ return i >= 0; });
-    stage.classList.add('dim');
-    stage.querySelectorAll('.hl').forEach(function(x){ x.classList.remove('hl'); });
-    box(k).classList.add('hl');
-    idx.forEach(function(i){ svg.querySelectorAll('[data-r="' + i + '"]').forEach(function(w){ w.classList.add('hl'); }); SR[i].path.forEach(function(p){ var b = box(p); if (b) b.classList.add('hl'); }); });
-    document.querySelectorAll('.slr').forEach(function(x){ x.classList.toggle('hl', idx.indexOf(+x.getAttribute('data-r')) >= 0); });
-    var name = box(k).querySelector('h3').firstChild.textContent;
-    sinfo.innerHTML = 'Через пул <b>' + name + '</b> идут: ' + (idx.map(function(i){ return SR[i].name; }).join(', ') || 'ничего — пул свободен') +
+  function focusPool(k, idx, name){
+    markLegend(idx);
+    if (!k) { sinfo.textContent = 'Наведите на маршрут или пул.'; return; }
+    sinfo.innerHTML = 'Через пул <b>' + esc(name) + '</b> идут: ' + esc(idx.map(function(i){ return SR[i].name; }).join(', ') || 'ничего — пул свободен') +
       (idx.length ? '. Если он ляжет целиком, лягут ' + (idx.length === 1 ? 'этот маршрут.' : 'эти маршруты.') : '.');
   }
   document.querySelectorAll('.slr').forEach(function(x){
     ['mouseenter','focus'].forEach(function(ev){ x.addEventListener(ev, function(){ focusRoute(+x.getAttribute('data-r')); }); });
     ['mouseleave','blur'].forEach(function(ev){ x.addEventListener(ev, function(){ focusRoute(null); }); });
-  });
-  if (stage) stage.querySelectorAll('.spool').forEach(function(x){
-    x.addEventListener('mouseenter', function(){ focusPool(x.getAttribute('data-pool')); });
-    x.addEventListener('mouseleave', function(){ focusRoute(null); });
   });
   function setView(v){
     document.querySelectorAll('[data-view]').forEach(function(x){ x.setAttribute('aria-selected', x.getAttribute('data-view') === v ? 'true' : 'false'); });
@@ -941,8 +875,6 @@ function addServer(role, poolId, title){
     if (v === 'scheme') draw();
   }
   document.querySelectorAll('[data-view]').forEach(function(x){ x.addEventListener('click', function(){ setView(x.getAttribute('data-view')); }); });
-  window.addEventListener('resize', draw);
-  if (document.fonts) document.fonts.ready.then(draw);
 
   /* route card (drawer) */
   var drawer = document.getElementById('drawer'), scrim = document.getElementById('scrim'), lastFocus = null;

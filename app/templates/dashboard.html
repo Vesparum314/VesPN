@@ -21,7 +21,7 @@
 {% if cards %}
 <div class="grid devs">
   {% for c in cards %}{% set d = c.d %}
-  <div class="card dev{% if d.retire_at %} retiring{% endif %}">
+  <div class="card dev{% if d.retire_at %} retiring{% endif %}" data-map="{{ c.map|join(',') }}">
     <div class="dev-top"><span class="badge b-{{ d.protocol }} b-dot">{{ protocol_labels.get(d.protocol, d.protocol) }}</span><b>{{ d.name }}</b></div>
     {% if d.retire_at %}<div class="dev-flag bad">{% if d.retire_reason == 'nosub' %}Будет удалено {{ d.retire_at.strftime('%d.%m') }}, если не добавить в приложение подписку — откройте устройство{% else %}Будет удалено {{ d.retire_at.strftime('%d.%m') }} — создайте новое устройство{% endif %}</div>{% endif %}
     {% if not c.access %}<div class="dev-flag bad">Нет доступа к маршруту</div>
@@ -37,6 +37,27 @@
 </div>
 {% else %}
 <div class="card"><div class="empty">Пока нет устройств — добавьте первое ниже.</div></div>
+{% endif %}
+
+{% if cmap.routes %}
+<div class="panel cmap" id="cmap">
+  <div class="panel-h"><div><h2>Карта маршрутов</h2>
+    <div class="cmap-sub">Куда идёт трафик ваших устройств{% if cmap.at %} — по проверке {{ cmap.at|ago }}{% endif %}. Наведите на устройство или маршрут.</div></div></div>
+  <div class="cmap-b">
+    <div class="smap">
+      <div>
+        <div class="cmap-scroll"><div class="sstage" id="cstage"></div></div>
+        <div class="ckey">
+          <span><i></i>работает</span>
+          <span><i class="bad"></i>не работает — <b class="c-bad">✕</b> где обрыв</span>
+          <span><span class="sdot bad"></span>сервер недоступен</span>
+        </div>
+      </div>
+      <div class="cleg" id="cleg"></div>
+    </div>
+  </div>
+</div>
+<script type="application/json" id="cmap-data">{{ cmap|tojson }}</script>
 {% endif %}
 
 {% if service_ready %}
@@ -101,6 +122,28 @@
   .dev .dev-actions form{margin-left:auto}
   .del{background:none;border:0;color:var(--muted);font:inherit;font-size:12.5px;cursor:pointer;text-decoration:underline;text-underline-offset:3px;padding:0}
   .del:hover{color:var(--bad)}
+  .dev{transition:border-color .15s}
+  .dev.hl{border-color:var(--accent)}
+
+  .cmap{margin-bottom:18px}
+  .cmap-sub{font-size:12.5px;color:var(--muted);margin-top:3px}
+  .cmap-b{padding:14px 18px 16px}
+  .cmap .smap{grid-template-columns:minmax(0,1fr) 260px}
+  .cmap .sstage{column-gap:64px}
+  .crl{display:grid;grid-template-columns:22px minmax(0,1fr);gap:3px 10px;padding:9px 12px;border:1px solid var(--border);border-radius:var(--radius-sm);background:var(--panel)}
+  .crl:hover,.crl.hl{border-color:var(--accent)}
+  .crl .sw{width:22px;height:0;border-top:4px solid;margin-top:9px}
+  .crl .sw.bad{border-top-style:dashed}
+  .crl b{font-family:var(--font-mono);font-size:14px;font-weight:500;overflow-wrap:anywhere}
+  .crl .st{grid-column:2;font-size:12.5px}
+  .crl .dv{grid-column:2;font-size:12px;color:var(--muted)}
+  .crl .dv b{font-family:inherit;font-size:inherit;color:var(--fg-soft)}
+  .cleg{display:flex;flex-direction:column;gap:6px}
+  .ckey{display:flex;gap:16px;flex-wrap:wrap;font-size:12px;color:var(--muted);margin-top:10px}
+  .ckey span{display:inline-flex;gap:7px;align-items:center}
+  .ckey i{display:inline-block;width:26px;height:0;border-top:3px solid var(--fg-soft)}
+  .ckey i.bad{border-top-style:dashed;border-color:var(--bad)}
+  @media (max-width:1100px){ .cmap .smap{grid-template-columns:1fr} }
 
   .nd-b{padding:16px 18px;display:flex;flex-direction:column;gap:10px}
   .nd-title{font-weight:600;font-size:13px;letter-spacing:.08em;text-transform:uppercase;color:var(--muted)}
@@ -148,7 +191,49 @@
   .apps a{color:var(--accent);font-weight:600}
   .apps .nt{color:var(--muted);font-size:12.5px;flex-basis:100%}
 </style>
+<script src="/static/scheme.js?v={{ asset_v }}"></script>
 <script>
+// «Карта маршрутов»: the user's routes on the shared map (app/static/scheme.js);
+// hovering a device lights up its routes, hovering a route — its devices.
+(function(){
+  var el = document.getElementById('cmap-data');
+  if (!el || !window.SchemeMap) return;
+  var D = JSON.parse(el.textContent), leg = document.getElementById('cleg');
+  var kit = SchemeMap(document.getElementById('cstage'), D, {onPool: function(k, idx){ mark(idx); }});
+  function esc(t){ var d = document.createElement('div'); d.textContent = t; return d.innerHTML; }
+  function names(ccs){ return ccs.map(SchemeMap.country).join(' / '); }
+  leg.innerHTML = D.routes.map(function(r, i){
+    var spare = r.exit_all.filter(function(c){ return r.exit_now.indexOf(c) < 0; });
+    var exit = r.exit_now.length ? 'сайты видят: ' + names(r.exit_now) + (spare.length ? ' · запасной выход — ' + names(spare) : '')
+             : (r.exit_all.length ? 'выход: ' + names(r.exit_all) : '');
+    var cls = r.sev === 'bad' ? 'c-bad' : r.sev === 'warn' ? 'c-warn' : 'c-ok';
+    return '<div class="crl" data-r="' + i + '"><span class="sw' + (r.sev === 'bad' ? ' bad' : '') + '" style="border-color:' + esc(r.color) + '"></span>' +
+      '<b>' + esc(r.name) + '</b>' +
+      ((r.word || r.transit) ? '<span class="st ' + cls + '">' + esc([r.word, r.transit ? 'через транзит' : ''].filter(Boolean).join(' · ')) + '</span>' : '') +
+      (exit ? '<span class="dv">' + esc(exit) + '</span>' : '') +
+      '<span class="dv">' + (r.devs.length ? 'устройства: <b>' + esc(r.devs.join(', ')) + '</b>' : 'устройств пока нет') + '</span></div>';
+  }).join('');
+  var devs = document.querySelectorAll('.dev[data-map]');
+  function mark(idx){
+    leg.querySelectorAll('.crl').forEach(function(b){ b.classList.toggle('hl', idx.indexOf(+b.getAttribute('data-r')) >= 0); });
+    devs.forEach(function(d){
+      var mine = d.getAttribute('data-map') ? d.getAttribute('data-map').split(',').map(Number) : [];
+      d.classList.toggle('hl', mine.some(function(i){ return idx.indexOf(i) >= 0; }));
+    });
+  }
+  leg.querySelectorAll('.crl').forEach(function(b){
+    var i = +b.getAttribute('data-r');
+    b.addEventListener('mouseenter', function(){ kit.focus([i]); mark([i]); });
+    b.addEventListener('mouseleave', function(){ kit.focus([]); mark([]); });
+  });
+  devs.forEach(function(d){
+    if (!d.getAttribute('data-map')) return;
+    var idx = d.getAttribute('data-map').split(',').map(Number);
+    d.addEventListener('mouseenter', function(){ kit.focus(idx); mark(idx); });
+    d.addEventListener('mouseleave', function(){ kit.focus([]); mark([]); });
+  });
+})();
+
 // «Новое устройство»: VLESS/NaiveProxy — subscription over every route by default
 // (a checkbox narrows it to one route); AmneziaWG — always one route.
 (function(){

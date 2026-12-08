@@ -90,9 +90,6 @@ def admin_park(request: Request, db: Session = Depends(get_db)):
                   ready={r.id: park.readiness(r, crt, gp_problems.get(r.gate_pool_id, "")) for r in routes},
                   attention=park.attention(routes, gate_pools, orphans, gst, crt, set(CERT_BUSY)),
                   broken=[r for r in routes if health[r.id]["state"] == "bad"],
-                  # scheme: pools in the order of the routes using them (fewer crossing wires)
-                  scheme_gp=_in_route_order(gate_pools, [r.gate_pool for r in routes]),
-                  scheme_ep=_in_route_order(exit_pools, [r.pool for r in routes]),
                   dev_total={r.id: sum(n for (rid, _), n in dev_counts.items() if rid == r.id) for r in routes},
                   live_ids={gid for gid, st in gst.items() if st["live"]},
                   gates_live=sum(1 for g in gates_all if gst.get(g.id, {}).get("live", True)),
@@ -100,15 +97,6 @@ def admin_park(request: Request, db: Session = Depends(get_db)):
                   protocols=ALL_PROTOCOLS, protocol_labels=PROTOCOL_LABELS,
                   fleet_pub=fleetkey.public_line(db), fleet_fp=fleetkey.fingerprint(db),
                   test_result=request.session.pop("_test", None))
-
-
-def _in_route_order(pools: list, used: list) -> list:
-    """`pools` reordered: first as the routes use them, then the unused ones."""
-    out = []
-    for p in used + pools:
-        if p is not None and p not in out:
-            out.append(p)
-    return out
 
 
 @router.post("/admin/park/route")
