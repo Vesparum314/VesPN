@@ -315,17 +315,24 @@ def provision_node(db: Session, node: Node) -> dict:
     deploy the AmneziaWG server (container). Persist the discovered params."""
     from .config import settings
 
+    from . import jobs
+
     awg_port = _pick_awg_port()  # fresh random port per node (ban lesson)
+    jobs.step("SSH и ключ парка", node)
     with connect(node) as n:
         provisioning.install_fleet_key(n, fleetkey.public_line(db))  # key-manage from here on
+        jobs.step("Базовые пакеты", node)
         provisioning.ensure_base(n)  # fresh Debian lacks curl, which the installers need
+        jobs.step("VLESS: 3x-ui и inbound", node)
         info = provisioning.install_3xui(n)
         provisioning.set_panel_localhost(n)  # panel reachable only via SSH tunnel
         provisioning.pin_xray_version(n, settings.xray_version, info["xui_port"])
         provisioning.create_vless_inbound(
             n, info["xui_path"], info["xui_port"], info["xui_token"], name=node.name
         )
+        jobs.step("AmneziaWG", node)
         awg_info = provisioning.install_amneziawg(n, listen_port=awg_port)
+        jobs.step("Служебное: fail2ban, подписка", node)
         provisioning.harden_subscription(n)  # no public :2096 sub server
         provisioning.disable_fail2ban(n)      # never ban the gate/panel
     node.xui_path = info["xui_path"]

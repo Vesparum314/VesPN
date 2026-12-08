@@ -92,6 +92,30 @@ def _rbytes(n) -> str:
 templates.env.filters["rbytes"] = _rbytes
 
 
+def _since(iso) -> str:
+    """'2026-12-06T11:20:00+00:00' -> 'с 06.12 14:20 · 2 сут' (Moscow time, how long)."""
+    from datetime import datetime, timedelta, timezone
+
+    try:
+        t = datetime.fromisoformat(str(iso))
+    except (TypeError, ValueError):
+        return ""
+    if t.tzinfo is None:
+        t = t.replace(tzinfo=timezone.utc)
+    msk = t.astimezone(timezone(timedelta(hours=3)))
+    secs = max(0, int((datetime.now(timezone.utc) - t).total_seconds()))
+    if secs < 3600:
+        dur = f"{secs // 60} мин"
+    elif secs < 48 * 3600:
+        dur = f"{secs // 3600} ч"
+    else:
+        dur = f"{secs // 86400} сут"
+    return f"с {msk:%d.%m %H:%M} · {dur}"
+
+
+templates.env.filters["since"] = _since
+
+
 # --- flash helpers ------------------------------------------------------
 def flash(request: Request, message: str, category: str = "info") -> None:
     request.session.setdefault("_flash", []).append({"m": message, "c": category})

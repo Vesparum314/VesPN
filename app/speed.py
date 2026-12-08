@@ -951,6 +951,184 @@ def _incident(db: Session, route: Route, proto: str, entry: Node, reason: str,
             log.warning("speed alert not sent: %s", e)
 
 
+# --- thresholds: «alarm below X Mbit/s, N heavy probes in a row» -------------------
+# Set per target (route · protocol · entry gate) on the «Скорость» page, suggested from
+# the last week. Unlike incidents (a probe far below the target's own norm), a
+# threshold is the admin's absolute floor. An alarm goes to Telegram once per
+# episode (again after `repeat_h` if it lasts), not in quiet hours (it waits for
+# them to end), and «восстановилась» when a probe is back above the floor.
+_K_THR = "speed_thresholds"      # {key: {"mbps": float, "n": int, "tg": bool}}
+_K_THR_OPT = "speed_thr_options"  # {"quiet": "01:00-08:00" | "", "repeat_h": int, "recovery": bool}
+_K_THR_STATE = "speed_thr_state"  # {key: {"since": iso, "sent": iso | None, "vals": [...]}}
+THR_DEFAULT_OPTS = {"quiet": "01:00-08:00", "repeat_h": 3, "recovery": True}
+
+
+def thr_key(route: Route, proto: str, entry: Node) -> str:
+    return f"{route.id}:{proto}:{entry.id}"
+
+
+def _json_get(db: Session, key: str, default):
+    raw = _get(db, key)
+    try:
+        v = json.loads(raw) if raw else default
+    except ValueError:
+        v = default
+    return v if isinstance(v, type(default)) else default
+
+
+def thresholds(db: Session) -> dict[str, dict]:
+    return _json_get(db, _K_THR, {})
+
+
+def thr_options(db: Session) -> dict:
+    return {**THR_DEFAULT_OPTS, **_json_get(db, _K_THR_OPT, {})}
+
+
+def set_thresholds(db: Session, thr: dict[str, dict], opts: dict) -> None:
+    _put(db, _K_THR, json.dumps(thr))
+    _put(db, _K_THR_OPT, json.dumps({**THR_DEFAULT_OPTS, **opts}))
+    st = _json_get(db, _K_THR_STATE, {})
+    _put(db, _K_THR_STATE, json.dumps({k: v for k, v in st.items() if k in thr}))
+    db.commit()
+
+
+def _in_quiet(quiet: str, t: datetime) -> bool:
+    """`quiet` 'HH:MM-HH:MM' in Moscow time (may wrap midnight)."""
+    m = re.fullmatch(r"\s*(\d{1,2}):(\d{2})\s*[-–]\s*(\d{1,2}):(\d{2})\s*", quiet or "")
+    if not m:
+        return False
+    a, b = int(m[1]) * 60 + int(m[2]), int(m[3]) * 60 + int(m[4])
+    msk = _aware(t).astimezone(timezone(timedelta(hours=3)))
+    x = msk.hour * 60 + msk.minute
+    return a <= x < b if a <= b else (x >= a or x < b)
+
+
+def week_stats(db: Session, route: Route, proto: str, entry: Node) -> dict:
+    """Heavy probes of the last 7 days: {n, median, p10, min, suggest} — `suggest` is
+    the 10th percentile rounded down to 5 Mbit/s (to 1 under 5), None if < 10 probes."""
+    vals = sorted(x.mbps for x in _target_q(db, PROBE_HEAVY, route, proto, entry, _now() - timedelta(days=7))
+                  .filter(ProbeSample.ok.is_(True)).all() if x.mbps is not None)
+    if not vals:
+        return {"n": 0, "median": None, "p10": None, "min": None, "suggest": None}
+    p10 = vals[int(0.1 * (len(vals) - 1))]  # the lower 10th percentile (nearest rank)
+    sug = None
+    if len(vals) >= 10:
+        sug = float(int(p10 // 5) * 5) if p10 >= 5 else float(max(1, int(p10)))
+    return {"n": len(vals), "median": statistics.median(vals), "p10": p10, "min": vals[0], "suggest": sug}
+
+
+def _episodes(samples: list[ProbeSample], mbps: float, n: int) -> list[dict]:
+    """Runs of ≥ n heavy probes in a row below `mbps` (a failed probe counts as
+    below): [{at, vals, end}] — `at` is when the alarm would have fired."""
+    out, run = [], []
+    for s in samples:
+        low = (not s.ok) or s.mbps is None or s.mbps < mbps
+        if low:
+            run.append(s)
+            if len(run) == n:
+                out.append({"at": _aware(s.at), "vals": [x.mbps if x.ok else None for x in run], "end": None})
+            elif len(run) > n:
+                out[-1]["vals"].append(s.mbps if s.ok else None)
+        else:
+            if len(run) >= n and out:
+                out[-1]["end"] = _aware(s.at)
+            run = []
+    return out
+
+
+def what_if(db: Session, thr: dict[str, dict], opts: dict) -> dict:
+    """The alarms the thresholds `thr` would have raised over the last 7 days:
+    {rows: [{at, label, vals, dur, quiet}], sent, quiet}."""
+    from .models import PROTOCOL_LABELS
+
+    since = _now() - timedelta(days=7)
+    rows = []
+    for route, proto, entry in targets(db):
+        t = thr.get(thr_key(route, proto, entry))
+        if not t or not t.get("mbps"):
+            continue
+        ss = _target_q(db, PROBE_HEAVY, route, proto, entry, since).order_by(ProbeSample.at).all()
+        for ep in _episodes(ss, float(t["mbps"]), max(1, int(t.get("n") or 1))):
+            dur = ((ep["end"] or _now()) - ep["at"]).total_seconds()
+            rows.append({"at": ep["at"], "label": f"{route.name} · {entry.name} · {PROTOCOL_LABELS.get(proto, proto)}",
+                         "vals": [v for v in ep["vals"]], "dur": dur, "open": ep["end"] is None,
+                         "quiet": _in_quiet(opts.get("quiet", ""), ep["at"]), "tg": bool(t.get("tg", True))})
+    rows.sort(key=lambda r: r["at"], reverse=True)
+    return {"rows": rows, "sent": sum(1 for r in rows if not r["quiet"] and r["tg"]),
+            "quiet": sum(1 for r in rows if r["quiet"])}
+
+
+def alarm_text(route: Route, proto: str, entry: Node, vals: list, t: dict, norm: float | None,
+               hint: str = "") -> str:
+    from .models import PROTOCOL_LABELS
+
+    shown = " → ".join("✕" if v is None else f"{v:g}" for v in vals[-4:])
+    return (f"🐢 {route.name} · {entry.name} · {PROTOCOL_LABELS.get(proto, proto)}\n"
+            f"Тяжёлые замеры {shown} Мбит/с — {len(vals)} раз подряд ниже порога {t['mbps']:g}"
+            + (f" (обычно {norm:.0f})" if norm else "") + (f"\n{hint}" if hint else "")
+            + "\n→ вкладка «Скорость»")
+
+
+def check_threshold(db: Session, route: Route, proto: str, entry: Node,
+                    vitals: dict[int, NodeSample] | None = None, send=None) -> str | None:
+    """After a heavy probe: raise / repeat / clear the alarm of this target. Returns
+    what happened ('alarm' | 'repeat' | 'recovered' | 'held' | None). `send(text)`
+    delivers to Telegram (default: the bot, if it is on)."""
+    key = thr_key(route, proto, entry)
+    t = thresholds(db).get(key)
+    if not t or not t.get("mbps"):
+        return None
+    n = max(1, int(t.get("n") or 1))
+    last = (_target_q(db, PROBE_HEAVY, route, proto, entry, _now() - timedelta(days=2))
+            .order_by(ProbeSample.at.desc(), ProbeSample.id.desc()).limit(n).all())
+    low = len(last) == n and all((not s.ok) or s.mbps is None or s.mbps < float(t["mbps"]) for s in last)
+    opts = thr_options(db)
+    state = _json_get(db, _K_THR_STATE, {})
+    cur = state.get(key)
+    now = _now()
+    if send is None:
+        def send(text: str) -> bool:
+            from . import tgbot
+
+            return tgbot.enabled() and tgbot.broadcast(text)
+    tg = bool(t.get("tg", True))
+    what = None
+    if low:
+        vals = [s.mbps if s.ok else None for s in reversed(last)]
+        if cur is None:
+            cur = {"since": now.isoformat(), "sent": None, "vals": vals}
+            what = "alarm"
+        else:
+            cur["vals"] = (cur.get("vals") or [])[-6:] + vals[-1:]
+            what = "held"
+        due = cur["sent"] is None or (now - datetime.fromisoformat(cur["sent"])).total_seconds() >= opts["repeat_h"] * 3600
+        if tg and due and not _in_quiet(opts.get("quiet", ""), now):
+            hint = ""
+            vs = (vitals or {}).get(entry.id)
+            if vs is not None and getattr(vs, "steal", None) and vs.steal >= 10:
+                hint = f"На гейте: steal {vs.steal:.0f}%"
+            if send(alarm_text(route, proto, entry, cur["vals"], t, heavy_norm(db, route, proto, entry), hint)):
+                what = "alarm" if cur["sent"] is None else "repeat"
+                cur["sent"] = now.isoformat()
+        state[key] = cur
+    elif cur is not None:
+        if tg and cur.get("sent") and opts.get("recovery", True):
+            s = last[0] if last else None
+            send(f"✅ {route.name} · {entry.name}: скорость восстановилась"
+                 + (f" — {s.mbps:g} Мбит/с" if s is not None and s.ok and s.mbps is not None else ""))
+        state.pop(key, None)
+        what = "recovered"
+    else:
+        return None
+    _put(db, _K_THR_STATE, json.dumps(state))
+    db.commit()
+    return what
+
+
+def thr_state(db: Session) -> dict:
+    return _json_get(db, _K_THR_STATE, {})
+
+
 # --- the cycle --------------------------------------------------------------
 def _pool_ready(db: Session, pool: ExitPool) -> bool:
     acct = probe_account(db, pool)
@@ -1001,6 +1179,11 @@ def run_cycle(db: Session, heavy_due: bool) -> dict:
         if heavy is None:
             continue
         summary["heavy"] += 1
+        try:
+            check_threshold(db, route, proto, entry, vitals)
+        except Exception as e:
+            log.warning("speed threshold check failed: %s", e)
+            db.rollback()
         low = heavy_low(db, heavy, route, proto, entry)
         if low:
             others_ok = [p for (rid, p, eid), (ls, loff) in lights.items()

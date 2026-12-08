@@ -1,7 +1,7 @@
 {% extends "base.html" %}
 {% block title %}Парк — {{ brand }}{% endblock %}
 {% block content %}
-{% macro jobbadge(n) %}{% set jl = {'provision':'раскатка','relay':'релей','transit':'транзит'} %}{% if n.job_running %}<span class="badge b-warn b-dot" title="идёт {{ jl.get(n.job_kind, n.job_kind or 'операция') }}…">⏳ {{ jl.get(n.job_kind, n.job_kind or 'операция') }}…</span>{% elif n.job_state == 'error' %}<span class="badge b-bad b-dot" title="{{ n.job_message }}">✗ {{ jl.get(n.job_kind, 'операция') }}</span>{% elif n.job_state == 'done' %}<span class="badge b-ok b-dot" title="{{ n.job_message }}">✓ {{ jl.get(n.job_kind, 'готово') }}</span>{% endif %}{% endmacro %}
+{% macro jobbadge(n) %}{% set jl = {'provision':'раскатка','relay':'релей','transit':'транзит'} %}{% if n.job_running %}<span class="badge b-warn b-dot" data-job-badge="{{ n.id }}" data-ops-open title="идёт {{ jl.get(n.job_kind, n.job_kind or 'операция') }}… — подробности">⏳ {{ jl.get(n.job_kind, n.job_kind or 'операция') }}…</span>{% elif n.job_state == 'error' %}<span class="badge b-bad b-dot" title="{{ n.job_message }}">✗ {{ jl.get(n.job_kind, 'операция') }}</span>{% elif n.job_state == 'done' %}<span class="badge b-ok b-dot" title="{{ n.job_message }}">✓ {{ jl.get(n.job_kind, 'готово') }}</span>{% endif %}{% endmacro %}
 {% macro keybadge(n) %}{% if not n.key_installed %}<span class="badge b-warn" title="пока по паролю — ключ парка встанет при раскатке">🔒 пароль</span>{% endif %}{% endmacro %}
 {% macro gdot(g) %}{% set st = gst.get(g.id, {}) %}{{ 'ok' if st.get('live', True) and st.get('probed') else ('warn' if not st.get('probed') else 'bad') }}{% endmacro %}
 {% macro gchip(g) %}<span class="srv" title="{{ gate_tip(g, gst.get(g.id)) }}"><span class="sdot {{ gdot(g) }}"></span>{{ g.name }}</span>{% endmacro %}
@@ -9,6 +9,7 @@
 {% macro schip(n) %}<span class="srv" title="{{ n.public_host }} · {{ {'synced':'развёрнут','unreachable':'недоступен','drifted':'рассинхрон'}.get(n.sync_state, 'не развёрнут') }}"><span class="sdot {{ sdot(n) }}"></span>{{ n.name }}</span>{% endmacro %}
 {% macro ppill(rp) %}<span class="pill {{ rp.protocol if rp.enabled else 'paused' }}" title="{{ rp.label }}{{ ' — на паузе' if not rp.enabled }}">{{ rp.label }}</span>{% endmacro %}
 {% macro forgetkey(n) %}<form method="post" action="/admin/nodes/{{ n.id }}/hostkey/forget" onsubmit="return confirm('Сбросить запомненный ключ SSH сервера {{ n.name }}?\n\nНужно только после переустановки ОС: при следующем подключении панель запомнит новый ключ.')"><button>Сбросить ключ SSH</button></form>{% endmacro %}
+{% macro order(url, i, total, label, tip) %}<form method="post" action="{{ url }}" class="prio-l" title="{{ tip }}"><button name="dir" value="up" aria-label="выше"{{ ' disabled' if i == 0 }}>▲</button><button name="dir" value="down" aria-label="ниже"{{ ' disabled' if i == total - 1 }}>▼</button><span class="ord{{ ' main' if i == 0 }}">{{ label }}</span></form>{% endmacro %}
 {% macro more(label='Ещё действия') %}<details class="more"><summary aria-label="{{ label }}" title="{{ label }}">⋯</summary><div class="menu">{{ caller() }}</div></details>{% endmacro %}
 {% set state_word = {'ok':'работает','warn':'требует внимания','bad':'не работает','off':'выключен'} %}
 {% set state_badge = {'ok':'b-ok','warn':'b-warn','bad':'b-bad','off':'b-exit'} %}
@@ -180,17 +181,36 @@
 <div class="ph">
   <div>
     <h1>Парк</h1>
-    <div class="state">{{ routes|length }} {{ 'маршрут' if routes|length % 10 == 1 and routes|length % 100 != 11 else ('маршрута' if routes|length % 10 in [2,3,4] and routes|length % 100 not in [12,13,14] else 'маршрутов') }}
-      · {% if broken %}<span class="bad">не работают: {{ broken|map(attribute='name')|join(', ') }}</span>{% elif routes %}все включённые работают{% else %}пока нет{% endif %}
-      {% if gates_total %} · гейтов отвечает из РФ: <b>{{ gates_live }} из {{ gates_total }}</b>{% endif %}</div>
+    {% if mon.at %}<div class="state">По последней проверке мониторинга, {{ mon.at[8:10] }}.{{ mon.at[5:7] }} {{ mon.at[11:16] }} UTC</div>{% endif %}
   </div>
   <div class="row-actions">
+    <button class="btn btn-ghost btn-sm" type="button" data-ops-open>Операции</button>
+    <a class="btn btn-ghost btn-sm" href="/admin/scenarios">Сценарии</a>
     <button class="btn btn-ghost btn-sm" type="button" onclick="addServer('', null, 'сервер')">+ Сервер</button>
     <button class="btn btn-ghost btn-sm" type="button" onclick="document.getElementById('dlg-gatepool').showModal()">+ Пул гейтов</button>
     <button class="btn btn-ghost btn-sm" type="button" onclick="document.getElementById('dlg-pool').showModal()">+ Пул выходов</button>
     <button class="btn btn-primary btn-sm" type="button" onclick="document.getElementById('dlg-route').showModal()">Создать маршрут</button>
   </div>
 </div>
+
+{% if routes or summary.exits %}
+<div class="sumrow">
+  <button type="button" class="sum{{ ' bad' if summary.routes_bad else (' warn' if summary.routes_ok < summary.routes_on else '') }}" data-filter="problems"
+          title="{{ ('не работают: ' ~ summary.routes_bad|join(', ')) if summary.routes_bad else 'показать маршруты с проблемами' }}">
+    <span class="v">{{ summary.routes_ok }} <span class="of">из {{ summary.routes_on }}</span></span>
+    <span class="l">маршрутов работают полностью{% if summary.routes_bad %} · <span class="c-bad">лежат: {{ summary.routes_bad|join(', ') }}</span>{% endif %}</span></button>
+  {% if gates_total %}<a class="sum{{ ' bad' if gates_live < gates_total }}" href="/admin/journal">
+    <span class="v">{{ gates_live }} <span class="of">из {{ gates_total }}</span></span><span class="l">гейтов отвечают из РФ</span></a>{% endif %}
+  <a class="sum{{ ' warn' if mon.dead }}" href="/admin/monitor#mx">
+    <span class="v">{{ mon.dead|length if mon.has else '—' }}</span>
+    <span class="l">{% if not mon.has %}мониторинг ещё не проверял выходы{% elif mon.dead %}не отвечают: {{ mon.dead|join(', ') }}{% else %}выходов не отвечает — все на связи{% endif %}</span></a>
+  <button type="button" class="sum{{ ' warn' if summary.pending or summary.drifted }}" data-go-tab="servers">
+    <span class="v">{{ summary.synced }} <span class="of">/ {{ summary.exits }}</span></span>
+    <span class="l">выходов развёрнуто{% if summary.pending %} · не развёрнуто {{ summary.pending }}{% endif %}{% if summary.drifted %} · рассинхрон/недоступны {{ summary.drifted }}{% endif %}</span></button>
+  {% if summary.jobs %}<button type="button" class="sum warn" data-ops-open>
+    <span class="v">{{ summary.jobs }}</span><span class="l">операций идёт — подробности</span></button>{% endif %}
+</div>
+{% endif %}
 
 {% if test_result %}
   <div class="flash flash-info">Проверка «{{ test_result.node }}»{% if test_result.direct %} <span class="badge b-warn b-dot">напрямую, в обход гейта</span>{% elif test_result.via %} <span class="muted">через {{ test_result.via }}</span>{% endif %}:
@@ -234,23 +254,33 @@
       <button role="tab" type="button" data-view="scheme" aria-selected="false">Схема</button>
     </div>
     <span class="muted" id="viewhint" style="font-size:12.5px"></span>
+    <span class="grow"></span>
+    <input type="search" id="rsearch" placeholder="Поиск: маршрут, сервер" aria-label="Поиск по маршрутам и серверам" style="width:200px">
+    <div class="seg seg-s" role="group" aria-label="Фильтр маршрутов">
+      <button type="button" data-rfilter="all" aria-selected="true">Все</button>
+      <button type="button" data-rfilter="problems" aria-selected="false">Проблемы{% if summary.problems %} <span class="n bad">{{ summary.problems }}</span>{% endif %}</button>
+      <button type="button" data-rfilter="chains" aria-selected="false">Цепочки</button>
+    </div>
   </div>
 
   <div class="rlist" id="rlist">
     {% if routes %}
-    <div class="rrow rhead" aria-hidden="true"><span>Маршрут</span><span>Протоколы</span><span>Вход</span><span>Выходы</span><span>Устр.</span><span>Готовность</span></div>
+    <div class="rrow rhead" aria-hidden="true"><span>Маршрут</span><span>Протоколы</span><span>Вход</span><span>Выходы</span><span>Устр.</span><span>Состояние</span></div>
     {% endif %}
     {% for r in routes %}
     {% set h = health[r.id] %}{% set rd = ready[r.id] %}{% set okn = rd|selectattr('ok')|list|length %}
     {% set busy = ((r.pool.members if r.pool else [])|selectattr('job_running')|list + r.gates|selectattr('job_running')|list + (r.transits if r.chain else [])|selectattr('job_running')|list)|first %}
-    <button type="button" class="rrow" data-route="{{ r.id }}" aria-expanded="false" title="{{ h.probs|join('; ') }}"{% if busy %} data-job-running="{{ busy.id }}"{% endif %}>
-      <span class="rname"><span class="sdot {{ h.state }}"></span>{{ r.name }}{% if r.chain %} <span class="badge b-chain" title="гейт → exit1 → exit2{{ ', закреплена' if r.chain_pinned }}">цепочка{{ ' 📌' if r.chain_pinned }}</span>{% endif %}</span>
+    {% set st = mon.states[r.id] %}{% set dg = mon.diag.get(r.id) %}
+    <button type="button" class="rrow" data-route="{{ r.id }}" aria-expanded="false" title="{{ h.probs|join('; ') }}"
+            data-state="{{ st }}" data-chain="{{ 1 if r.chain else 0 }}"
+            data-q="{{ ([r.name, r.gate_pool.name if r.gate_pool else '', r.pool.name if r.pool else ''] + r.gates|map(attribute='name')|list + (r.pool.members|map(attribute='name')|list if r.pool else []) + (r.transits|map(attribute='name')|list if r.chain else []))|join(' ')|lower }}"{% if busy %} data-job-running="{{ busy.id }}"{% endif %}>
+      <span class="rname"><span class="sdot {{ st }}"></span>{{ r.name }}{% if r.chain %} <span class="badge b-chain" title="гейт → exit1 → exit2{{ ', закреплена' if r.chain_pinned }}">цепочка{{ ' 📌' if r.chain_pinned }}</span>{% endif %}</span>
       <span class="cellwrap">{% for rp in r.protos_sorted %}{{ ppill(rp) }}{% else %}<span class="muted">—</span>{% endfor %}</span>
       <span class="cellwrap">{% if r.is_direct %}<span class="hopname">напрямую</span>{% else %}<span class="hopname">{{ r.gate_pool.name }}</span>{% for g in r.gates %}{{ gchip(g) }}{% else %}<span class="muted">нет гейтов</span>{% endfor %}{% endif %}</span>
       {% if r.chain %}<span class="cellwrap"><span class="hopname">exit1</span>{% for t in r.active_transits %}{{ schip(t) }}{% else %}<span class="muted">—</span>{% endfor %}<span class="hopname">→ exit2</span>{% for n in (r.pool.members if r.pool else []) %}{{ schip(n) }}{% else %}<span class="muted">—</span>{% endfor %}</span>
       {% else %}<span class="cellwrap"><span class="hopname">{{ r.pool.name if r.pool else '—' }}</span>{% for n in (r.pool.members|sort(attribute='priority') if r.pool else []) %}{{ schip(n) }}{% else %}<span class="muted">нет серверов</span>{% endfor %}</span>{% endif %}
       <span class="mono-s">{{ dev_total[r.id] }}</span>
-      <span class="ready {{ 'part' if okn < rd|length }}">{% if busy %}<span class="badge b-warn b-dot">⏳ применяется</span>{% else %}<span class="bar"><i style="width:{{ (100 * okn / rd|length)|round|int }}%"></i></span>{{ okn }}/{{ rd|length }}{% endif %}</span>
+      <span class="ready {{ 'part' if okn < rd|length }}">{% if busy %}<span class="badge b-warn b-dot" data-job-badge="{{ busy.id }}" data-ops-open>⏳ применяется</span>{% elif dg and dg.sev != 'info' %}<span class="state-word {{ 'c-bad' if dg.sev == 'bad' else 'c-warn' }}" title="{{ dg.text }}">{{ dg.kind_label }}</span>{% elif h.state in ('bad', 'warn') and h.probs %}<span class="state-word {{ 'c-bad' if h.state == 'bad' else 'c-warn' }}">{{ h.probs[0] }}</span>{% elif not r.enabled %}<span class="state-word c-mut">выключен</span>{% else %}<span class="bar"><i style="width:{{ (100 * okn / rd|length)|round|int }}%"></i></span>{{ okn }}/{{ rd|length }}{% endif %}</span>
     </button>
     {% else %}
     <div class="empty-l">Маршрутов нет. Добавьте серверы, разложите их по пулам («Серверы и пулы»), затем «Создать маршрут».</div>
@@ -271,10 +301,10 @@
       </div>
       <div class="bcol"><div class="colh">Маршруты</div>
         {% for r in routes %}{% set h = health[r.id] %}
-        <button type="button" class="bnode route" data-route="{{ r.id }}" id="br-{{ r.id }}"
+        <button type="button" class="bnode route" data-route="{{ r.id }}" id="br-{{ r.id }}" data-state="{{ mon.states[r.id] }}" data-chain="{{ 1 if r.chain else 0 }}"
                 data-gp="{{ 'bg-' ~ r.gate_pool_id if r.gate_pool_id else '' }}" data-ep="{{ 'be-' ~ r.pool_id if r.pool_id else '' }}"
                 data-in="{{ 'ok' if h.live else 'bad' }}" data-out="{{ 'off' if not r.active_protocols else ('ok' if h.deployed else 'bad') }}">
-          <h3><span class="sdot {{ h.state }}"></span>{{ r.name }}{% if r.chain %} <span class="badge b-chain">цепочка</span>{% endif %}</h3>
+          <h3><span class="sdot {{ mon.states[r.id] }}"></span>{{ r.name }}{% if r.chain %} <span class="badge b-chain">цепочка</span>{% endif %}</h3>
           <div class="pp">{% for rp in r.protos_sorted %}{{ ppill(rp) }}{% endfor %}</div>
           <div class="via">{% if r.chain %}{{ r.hops }}{% else %}{{ 'напрямую' if r.is_direct else 'гейты «' ~ r.gate_pool.name ~ '»' }} → выходы «{{ r.pool.name if r.pool else '—' }}»{% endif %}</div>
           {% if h.probs %}<div class="warnl">{{ h.probs[0] }}{% if h.probs|length > 1 %} · ещё {{ h.probs|length - 1 }}{% endif %}</div>{% endif %}
@@ -324,7 +354,7 @@
         {% call more() %}
           <form method="post" action="/admin/nodes/{{ n.id }}/test"><button>Проверить SSH</button></form>
           {{ forgetkey(n) }}<hr>
-          <form method="post" action="/admin/nodes/{{ n.id }}/delete" onsubmit="return confirm('Удалить {{ n.name }}?')"><button class="danger">Удалить сервер</button></form>
+          <form method="post" action="/admin/nodes/{{ n.id }}/delete" data-impact="/admin/impact/node/{{ n.id }}?action=delete"><button class="danger">Удалить сервер</button></form>
         {% endcall %}
       </div>
     </div>
@@ -347,7 +377,7 @@
         {% call more() %}
           <form method="post" action="/admin/nodes/{{ n.id }}/test"><button>Проверить через гейт</button></form>
           {{ forgetkey(n) }}<hr>
-          <form method="post" action="/admin/nodes/{{ n.id }}/delete" onsubmit="return confirm('Удалить сервер {{ n.name }}? Он выйдет из цепочек: {{ chains_of.get(n.id, [])|join(', ') }}.')"><button class="danger">Удалить сервер</button></form>
+          <form method="post" action="/admin/nodes/{{ n.id }}/delete" data-impact="/admin/impact/node/{{ n.id }}?action=delete"><button class="danger">Удалить сервер</button></form>
         {% endcall %}
       </div>
     </div>
@@ -379,13 +409,12 @@
           <span class="meta">{% if not st.get('probed') %}журнал ещё не проверял{% elif st.live %}{% if st.clients is not none %}{{ st.clients }} клиент.{% else %}отвечает{% endif %}{% else %}не отвечает из РФ{% if st.since %} с {{ st.since }}{% endif %}{% endif %}</span>
           {{ keybadge(g) }} {{ jobbadge(g) }}
           <div class="ctl">
-            <form method="post" action="/admin/nodes/{{ g.id }}/priority" class="status-form" title="приоритет: меньше — через этот гейт панель управляет выходами в первую очередь">
-              <input name="priority" type="number" value="{{ g.priority }}" class="prio" aria-label="Приоритет"><button class="btn btn-ghost btn-xs">OK</button></form>
+            {{ order("/admin/nodes/" ~ g.id ~ "/move", loop.index0, loop.length, "управление: " ~ loop.index ~ "-й", "через какой гейт панель ходит к выходам: сначала через первый") }}
             {% call more() %}
               <form method="post" action="/admin/nodes/{{ g.id }}/test"><button>Проверить SSH</button></form>
               {{ forgetkey(g) }}
-              <form method="post" action="/admin/nodes/{{ g.id }}/gate_pool" onsubmit="return confirm('Убрать {{ g.name }} из пула «{{ gp.name }}»?')"><input type="hidden" name="gate_pool_id" value=""><button>Убрать из пула</button></form><hr>
-              <form method="post" action="/admin/nodes/{{ g.id }}/delete" onsubmit="return confirm('Удалить гейт {{ g.name }}?')"><button class="danger">Удалить сервер</button></form>
+              <form method="post" action="/admin/nodes/{{ g.id }}/gate_pool" data-impact="/admin/impact/node/{{ g.id }}?action=unpool"><input type="hidden" name="gate_pool_id" value=""><button>Убрать из пула</button></form><hr>
+              <form method="post" action="/admin/nodes/{{ g.id }}/delete" data-impact="/admin/impact/node/{{ g.id }}?action=delete"><button class="danger">Удалить сервер</button></form>
             {% endcall %}
           </div>
         </div>
@@ -416,14 +445,20 @@
           <span class="meta">{% if n.sync_state == 'synced' %}развёрнут{% elif n.sync_state == 'unreachable' %}недоступен{% elif n.sync_state == 'drifted' %}рассинхрон{% else %}не развёрнут{% endif %}{% if n.has_xui or n.key_installed %} · AWG :{{ n.awg_port }} · 3x-ui {{ '✓' if n.has_xui else '—' }}{% endif %}</span>
           {{ keybadge(n) }} {{ jobbadge(n) }}
           <div class="ctl">
-            <form method="post" action="/admin/nodes/{{ n.id }}/priority" class="status-form" title="приоритет: меньше — основной, остальные — резерв">
-              <input name="priority" type="number" value="{{ n.priority }}" class="prio" aria-label="Приоритет"><button class="btn btn-ghost btn-xs">OK</button></form>
+            {# the one action this server's state calls for; the rest is in ⋯ #}
+            {% if not n.job_running %}
+              {% if n.sync_state == 'unreachable' %}<form method="post" action="/admin/nodes/{{ n.id }}/test"><button class="btn btn-ghost btn-xs" title="панель не достучалась при последней синхронизации">Проверить SSH</button></form>
+              {% elif n.sync_state == 'drifted' or (n.sync_state == 'pending' and (n.has_xui or n.key_installed)) %}<form method="post" action="/admin/nodes/{{ n.id }}/converge"><button class="btn btn-xs" title="доставить недостающее и сверить учётки — работающее не переустанавливается">Привести к пулу</button></form>
+              {% elif n.sync_state == 'pending' %}<form method="post" action="/admin/nodes/{{ n.id }}/provision"><button class="btn btn-xs" title="установить протоколы пула и учётки; в релей сервер попадёт после успеха">Развернуть</button></form>
+              {% endif %}
+            {% endif %}
+            {{ order("/admin/nodes/" ~ n.id ~ "/move", loop.index0, loop.length, "основной" if loop.first else "резерв " ~ loop.index0, "гейты шлют клиентов на основной, на резерв — когда основной не отвечает") }}
             {% call more() %}
               <form method="post" action="/admin/nodes/{{ n.id }}/test"><button>Проверить через гейт</button></form>
               <form method="post" action="/admin/nodes/{{ n.id }}/test" onsubmit="return confirm('Подключиться к {{ n.name }} НАПРЯМУЮ, в обход гейта?\n\nВидимое соединение Хаб→выход. Только для диагностики.')"><input type="hidden" name="direct" value="1"><button>Проверить напрямую ⚠</button></form>
               {{ forgetkey(n) }}
-              <form method="post" action="/admin/nodes/{{ n.id }}/pool" onsubmit="return confirm('Убрать {{ n.name }} из пула «{{ p.name }}»?')"><input type="hidden" name="pool_id" value=""><button>Убрать из пула</button></form><hr>
-              <form method="post" action="/admin/nodes/{{ n.id }}/delete" onsubmit="return confirm('Удалить сервер {{ n.name }}?')"><button class="danger">Удалить сервер</button></form>
+              <form method="post" action="/admin/nodes/{{ n.id }}/pool" data-impact="/admin/impact/node/{{ n.id }}?action=unpool"><input type="hidden" name="pool_id" value=""><button>Убрать из пула</button></form><hr>
+              <form method="post" action="/admin/nodes/{{ n.id }}/delete" data-impact="/admin/impact/node/{{ n.id }}?action=delete"><button class="danger">Удалить сервер</button></form>
             {% endcall %}
           </div>
         </div>
@@ -474,6 +509,34 @@
   <div class="dr-b">
     {% if h.probs %}<div class="flash flash-error" style="margin:0">{{ h.probs|join(' · ') }}</div>{% endif %}
 
+    {% set paths = mon.paths.get(r.id) %}{% set dg = mon.diag.get(r.id) %}
+    {% if paths %}
+    <section class="dr-sec"><h4>Сейчас · путь клиента через каждый вход</h4>
+      <table class="cpath">
+        <tr><th>вход</th><th></th><th>{{ 'exit1' if r.chain else 'выход' }}</th>{% if r.chain %}<th></th><th>exit2</th>{% endif %}<th></th></tr>
+        {% for p in paths %}{% set on = p.hops|selectattr('on')|list %}{% set hop = (on or p.hops)|first %}
+        <tr title="{{ p.why }}">
+          <td><span class="hop {{ 'ok' if p.ok else ('' if p.unknown else 'bad') }}"><span class="sdot {{ 'ok' if p.ok else ('warn' if p.unknown else 'bad') }}"></span>{{ p.gate }}</span></td>
+          <td><span class="lnk2 {{ 'ok' if on else ('' if p.unknown else 'bad') }}"></span></td>
+          <td>{% if hop %}<span class="hop {{ 'ok' if on else 'skip' }}">{{ hop.name }}</span>{% else %}<span class="muted">—</span>{% endif %}</td>
+          {% if r.chain %}<td><span class="lnk2 {{ 'ok' if p.tail and on else ('bad' if p.tail is false else '') }}"></span></td>
+          <td><span class="hop {{ 'ok' if p.ok else 'skip' }}">{{ p.exit2 or '—' }}</span></td>{% endif %}
+          <td class="mono">{% if p.ok %}<span class="c-ok">✓</span>{% elif p.unknown %}<span class="c-mut" title="{{ p.why }}">?</span>{% else %}<span class="c-bad">✕</span> <small class="muted">{{ p.why }}</small>{% endif %}</td>
+        </tr>
+        {% endfor %}
+      </table>
+      {% if dg and dg.sev != 'info' %}
+      <div class="callout {{ 'warn' if dg.sev == 'warn' }}" style="margin-top:8px"><span><b>{{ dg.kind_label }}.</b> {{ dg.text }}</span></div>
+      <div class="row-actions" style="justify-content:flex-start;margin-top:8px">
+        {% for a in dg.actions if a.label != 'Открыть маршрут' %}
+          {% if a.post %}<form method="post" action="{{ a.post }}">{% for k, v in (a.fields or {}).items() %}<input type="hidden" name="{{ k }}" value="{{ v }}">{% endfor %}<button class="btn btn-xs {{ '' if loop.first else 'btn-ghost' }}">{{ a.label }}</button></form>
+          {% else %}<a class="btn btn-xs {{ '' if loop.first else 'btn-ghost' }}" href="{{ a.href }}">{{ a.label }}</a>{% endif %}
+        {% endfor %}
+      </div>
+      {% endif %}
+    </section>
+    {% endif %}
+
     {% if r.chain %}
     <section class="dr-sec"><h4>Путь клиента · цепочка</h4>
       <div class="pathbox chain">
@@ -486,15 +549,14 @@
           <div class="list">{% for g in r.pool_gates %}<span class="trow">{{ gchip(g) }}{% if r.chain_pinned and g.id == r.pin_gate_id %}<span class="badge b-ok">закреплён</span>{% elif r.chain_pinned %}<span class="muted" style="font-size:12px">не для этой цепочки</span>{% endif %}</span>{% else %}<span class="muted">в пуле нет гейтов</span>{% endfor %}</div>
         </div>
         <span class="arrowc" aria-hidden="true">↓</span>
-        <div class="hopb"><span class="lbl">exit1 · транзит (меньше приоритет — раньше)</span>
+        <div class="hopb"><span class="lbl">exit1 · транзит (по порядку: основной, резерв)</span>
           <div class="list">
           {% for l in r.transit_links|sort(attribute='priority') %}{% set t = l.node %}
             <div class="trow">{{ schip(t) }}
               <span class="muted" style="font-size:12px">{% if t.pool_id %}выход пула «{{ pool_names.get(t.pool_id, '?') }}»{% else %}только для цепочек{% endif %}</span>
               {% if r.chain_pinned and t.id == r.pin_transit_id %}<span class="badge b-ok">закреплён</span>{% endif %}
               {{ jobbadge(t) }}<span class="grow"></span>
-              <form method="post" action="/admin/routes/{{ r.id }}/transits/{{ t.id }}/priority" class="status-form" title="приоритет: меньше — гейты шлют цепочку сюда в первую очередь">
-                <input name="priority" type="number" value="{{ l.priority }}" class="prio" aria-label="Приоритет {{ t.name }}"><button class="btn btn-ghost btn-xs">OK</button></form>
+              {{ order("/admin/routes/" ~ r.id ~ "/transits/" ~ t.id ~ "/move", loop.index0, loop.length, "основной" if loop.first else "резерв " ~ loop.index0, "гейты шлют цепочку на основной exit1, на резерв — когда основной не отвечает") }}
               <form method="post" action="/admin/routes/{{ r.id }}/transits/{{ t.id }}/delete" onsubmit="return confirm('Убрать {{ t.name }} из exit1 цепочки «{{ r.name }}»? Пересылка цепочки с него снимется; его собственные маршруты не затронуты.')">
                 <button class="btn btn-ghost btn-xs" aria-label="Убрать {{ t.name }} из exit1" title="убрать из цепочки">✕</button></form>
             </div>
@@ -503,7 +565,7 @@
           {% set tids = r.transits|map(attribute='id')|list %}
           {% set cand = exits_all|rejectattr('id', 'in', tids)|list %}
           {% if cand %}<form method="post" action="/admin/routes/{{ r.id }}/transits" class="iform">
-            <select name="node_id" aria-label="Добавить exit1">{% for n in cand if not (p and n.pool_id == p.id) %}<option value="{{ n.id }}">{{ n.name }}{% if n.pool_id %} · выход «{{ pool_names.get(n.pool_id, '?') }}»{% else %} · без пула{% endif %}</option>{% endfor %}</select>
+            <select name="node_id" aria-label="Добавить exit1">{% for n in cand if not (p and n.pool_id == p.id) %}<option value="{{ n.id }}">{{ n.name }}{% if n.name in mon.exit1.get(r.id, []) %} ✓ видят все гейты{% endif %}{% if n.pool_id %} · выход «{{ pool_names.get(n.pool_id, '?') }}»{% else %} · без пула{% endif %}</option>{% endfor %}</select>
             <button class="btn btn-ghost btn-xs">+ exit1</button></form>{% endif %}
         </div>
         <span class="arrowc" aria-hidden="true">↓</span>
@@ -638,12 +700,16 @@
     <form method="post" action="/admin/routes/{{ r.id }}/reconcile"><button class="btn btn-ghost btn-xs" title="Сверить учётки клиентов на выходах с панелью">Синхронизировать учётки</button></form>
     <form method="post" action="/admin/routes/{{ r.id }}/toggle"><button class="btn btn-ghost btn-xs">{{ 'Выключить маршрут' if r.enabled else 'Включить маршрут' }}</button></form>
     <span class="grow"></span>
-    <form method="post" action="/admin/routes/{{ r.id }}/delete" onsubmit="return confirm('Удалить маршрут «{{ r.name }}»? Устройства на нём останутся без маршрута; пулы и серверы останутся.')"><button class="btn btn-ghost btn-xs btn-danger">Удалить маршрут</button></form>
+    <form method="post" action="/admin/routes/{{ r.id }}/delete" data-impact="/admin/impact/route/{{ r.id }}"><button class="btn btn-ghost btn-xs btn-danger">Удалить маршрут</button></form>
   </div>
 </template>
 {% endfor %}
 <div class="scrim" id="scrim"></div>
 <aside class="drawer park" id="drawer" role="dialog" aria-modal="true" aria-label="Маршрут"></aside>
+<aside class="drawer park" id="opsdrawer" role="dialog" aria-modal="true" aria-label="Операции">
+  <div class="dr-h"><h2 style="font-family:var(--font-display)">Операции</h2><span class="grow"></span><button class="iconbtn" type="button" data-ops-close aria-label="Закрыть" style="width:30px;height:30px">✕</button></div>
+  <div class="dr-b" id="opsbody"><span class="muted">Загрузка…</span></div>
+</aside>
 
 {# ----------------------------------------------------------- dialogs #}
 <dialog id="dlg-route">
@@ -899,10 +965,87 @@ function addServer(role, poolId, title){
     if (lastFocus && lastFocus.focus) lastFocus.focus();
   }
   scrim.addEventListener('click', closeRoute);
-  document.addEventListener('keydown', function(e){ if (e.key === 'Escape' && drawer.classList.contains('on')) closeRoute(); });
+  document.addEventListener('keydown', function(e){ if (e.key === 'Escape' && drawer.classList.contains('on') && !document.querySelector('dialog[open]')) closeRoute(); });
+
+  /* «Операции»: running jobs step by step + the latest finished ones (/admin/ops). */
+  var ops = document.getElementById('opsdrawer'), opsBody = document.getElementById('opsbody'), opsTimer = null;
+  function esc(s){ var d = document.createElement('div'); d.textContent = s == null ? '' : String(s); return d.innerHTML; }
+  function stepLi(s, i){
+    var mark = s.state === 'ok' ? '<span class="st ok">✓</span>' : s.state === 'bad' ? '<span class="st bad">✕</span>'
+      : s.state === 'run' ? '<span class="st run"></span>' : '<span class="st">' + (i + 1) + '</span>';
+    var d = s.state === 'todo' ? (s.usual ? '~' + s.usual : '') : s.sec + (s.state === 'run' && s.usual ? ' / ~' + s.usual : '');
+    return '<li class="' + (s.state === 'todo' ? 'todo' : s.state === 'run' ? 'cur' : '') + '">' + mark +
+      '<span>' + esc(s.t) + (s.note ? '<small>' + esc(s.note) + '</small>' : '') + '</span><span class="d' + (s.slow ? ' slow' : '') + '">' + esc(d) + '</span></li>';
+  }
+  function renderOps(d){
+    var h = '';
+    (d.running || []).forEach(function(r){
+      var done = r.steps.filter(function(s){ return s.state === 'ok'; }).length;
+      var pct = r.total ? Math.round(100 * done / r.total) : 5;
+      h += '<div class="op"><div class="op-h"><span class="badge b-warn b-dot">' + (r.stop ? 'останавливается' : 'идёт') + '</span><h3>' +
+        esc(r.label + ' · ' + r.node) + '</h3><span class="tm"><b>' + esc(r.elapsed) + '</b>' + (r.usual ? ' · обычно ~' + esc(r.usual) : '') + '</span></div>' +
+        '<div class="prog"><i class="' + (r.slow ? 'warn' : '') + '" style="width:' + Math.max(pct, 3) + '%"></i></div>' +
+        '<ol class="steps2">' + (r.steps.length ? r.steps.map(stepLi).join('') : '<li class="todo"><span class="st run"></span><span>подключение…</span><span></span></li>') + '</ol>' +
+        (r.tail.length ? '<div class="tail">' + r.tail.map(esc).join('\n') + '</div>' : '') +
+        '<div class="op-f">' + (r.stop ? '<span class="muted" style="font-size:12.5px">Остановится перед следующим шагом.</span>'
+          : '<button class="btn btn-ghost btn-xs" type="button" data-stop="' + r.node_id + '">Остановить после этого шага</button>' +
+            '<span class="muted" style="font-size:12px">Остановка безопасна: незаконченный сервер не попадает в релей.</span>') + '</div></div>';
+    });
+    if (!h) h = '<div class="muted" style="font-size:13.5px">Сейчас ничего не идёт.</div>';
+    h += '<section class="dr-sec"><h4>Последние операции</h4><table class="hist"><tbody>';
+    (d.history || []).forEach(function(r){
+      var badge = r.state === 'done' ? '<span class="badge b-ok">готово</span>' : r.state === 'stopped'
+        ? '<span class="badge b-warn">остановлена</span>' : '<span class="badge b-bad b-dot">ошибка</span>';
+      h += '<tr><td class="mono" style="white-space:nowrap">' + esc(r.when) + '</td><td>' + esc(r.label + ' · ' + r.node) +
+        (r.state !== 'done' ? '<small>' + esc(r.message) + '</small>' : '') + '</td><td>' + badge + '</td><td class="mono">' + esc(r.dur) + '</td><td style="white-space:nowrap">' +
+        (r.retry ? '<form method="post" action="' + r.retry + '" style="display:inline"><button class="btn btn-ghost btn-xs">Повторить</button></form> ' : '') +
+        '<button class="btn btn-ghost btn-xs" type="button" data-log="' + r.id + '">Лог</button></td></tr>' +
+        '<tr hidden id="log-' + r.id + '"><td colspan="5"></td></tr>';
+    });
+    if (!(d.history || []).length) h += '<tr><td class="muted">Пока пусто.</td></tr>';
+    opsBody.innerHTML = h + '</tbody></table></section>';
+  }
+  function badges(d){
+    (d.running || []).forEach(function(r){
+      document.querySelectorAll('[data-job-badge="' + r.node_id + '"]').forEach(function(b){
+        b.textContent = '⏳ ' + r.label.toLowerCase() + ' ' + (r.steps.length ? r.n + '/' + r.total + ' · ' : '') + r.elapsed;
+      });
+    });
+  }
+  function pollOps(){
+    return fetch('/admin/ops', {credentials: 'same-origin'}).then(function(r){ return r.ok ? r.json() : null; })
+      .then(function(d){ if (!d) return; badges(d); if (ops.classList.contains('on')) renderOps(d); }).catch(function(){});
+  }
+  function openOps(){
+    ops.classList.add('on'); scrim.classList.add('on'); put(S, 'panel.park.ops', '1');
+    pollOps();
+  }
+  function closeOps(){ ops.classList.remove('on'); if (!drawer.classList.contains('on')) scrim.classList.remove('on'); put(S, 'panel.park.ops', null); }
+  scrim.addEventListener('click', closeOps);
+  ops.addEventListener('click', function(e){
+    e.stopPropagation();
+    var t = e.target;
+    if (t.closest('[data-ops-close]')) { closeOps(); return; }
+    var st = t.closest('[data-stop]');
+    if (st) { fetch('/admin/ops/' + st.getAttribute('data-stop') + '/stop', {method: 'POST', credentials: 'same-origin'}).then(pollOps); return; }
+    var lg = t.closest('[data-log]');
+    if (lg) {
+      var row = document.getElementById('log-' + lg.getAttribute('data-log'));
+      if (!row.hidden) { row.hidden = true; return; }
+      fetch('/admin/ops/run/' + lg.getAttribute('data-log'), {credentials: 'same-origin'}).then(function(r){ return r.json(); }).then(function(r){
+        row.firstChild.innerHTML = '<ol class="steps2">' + (r.steps || []).map(function(s, i){ return stepLi({t: s.t, state: s.state, sec: s.sec + ' с', note: s.note}, i); }).join('') + '</ol>' +
+          ((r.tail || []).length ? '<div class="tail">' + r.tail.map(function(x){ return esc(x[0] + ' ' + x[1]); }).join('\n') + '</div>' : '');
+        row.hidden = false;
+      });
+    }
+  });
+  if (document.querySelector('[data-job-badge]')) { pollOps(); opsTimer = setInterval(pollOps, 3000); }
+  if (get(S, 'panel.park.ops', null)) openOps();
+  if (!opsTimer) opsTimer = setInterval(function(){ if (ops.classList.contains('on')) pollOps(); }, 3000);
 
   document.addEventListener('click', function(e){
     var t = e.target;
+    if (t.closest('[data-ops-open]')) { e.preventDefault(); openOps(); return; }
     var r = t.closest('[data-route]');
     if (r && !drawer.contains(r)) { openRoute(r.getAttribute('data-route')); return; }
     if (t.closest('[data-close]')) { closeRoute(); return; }
@@ -923,10 +1066,74 @@ function addServer(role, poolId, title){
     if (confirm(s.getAttribute('data-confirm'))) s.form.submit(); else s.value = s.getAttribute('data-orig');
   });
 
+  /* filter + search over routes (list and scheme). «Проблемы» is the default while
+     something is broken, until the admin picks a filter themselves (remembered). */
+  var rlist = document.getElementById('rlist'), rsearch = document.getElementById('rsearch');
+  var hiddenRow = document.createElement('button');
+  hiddenRow.type = 'button'; hiddenRow.className = 'rrow dimrow'; hiddenRow.hidden = true;
+  if (rlist) rlist.appendChild(hiddenRow);
+  var anyProblem = !!document.querySelector('.rrow[data-state="bad"], .rrow[data-state="warn"]');
+  var rf = get(L, 'panel.park.rfilter', anyProblem ? 'problems' : 'all');
+  function match(el, q){
+    var st = el.getAttribute('data-state'), ch = el.getAttribute('data-chain') === '1';
+    var okF = rf === 'all' || (rf === 'problems' && (st === 'bad' || st === 'warn')) || (rf === 'chains' && ch);
+    var hay = el.getAttribute('data-q') || el.textContent.toLowerCase();
+    return okF && (!q || hay.indexOf(q) >= 0);
+  }
+  function applyFilter(){
+    var q = (rsearch && rsearch.value || '').trim().toLowerCase(), hidden = 0;
+    document.querySelectorAll('[data-rfilter]').forEach(function(b){ b.setAttribute('aria-selected', b.getAttribute('data-rfilter') === rf ? 'true' : 'false'); });
+    document.querySelectorAll('#rlist .rrow[data-route]').forEach(function(el){ var m = match(el, q); el.hidden = !m; if (!m) hidden++; });
+    document.querySelectorAll('.bnode.route').forEach(function(el){ el.classList.toggle('dimf', !match(el, q)); });
+    hiddenRow.hidden = !hidden;
+    hiddenRow.innerHTML = '<span class="muted" style="grid-column:1/-1;font-size:13px">Скрыто фильтром: ' + hidden + ' — показать все</span>';
+  }
+  hiddenRow.addEventListener('click', function(e){ e.stopPropagation(); rf = 'all'; put(L, 'panel.park.rfilter', rf); if (rsearch) rsearch.value = ''; applyFilter(); });
+  document.querySelectorAll('[data-rfilter]').forEach(function(b){ b.addEventListener('click', function(){ rf = b.getAttribute('data-rfilter'); put(L, 'panel.park.rfilter', rf); applyFilter(); }); });
+  document.querySelectorAll('[data-filter]').forEach(function(b){ b.addEventListener('click', function(){ rf = b.getAttribute('data-filter'); put(L, 'panel.park.rfilter', rf); showTab('routes'); applyFilter(); }); });
+  if (rsearch) rsearch.addEventListener('input', applyFilter);
+  applyFilter();
+
+  // Links from «Мониторинг»: ?open=<route id> opens its card, ?tab=servers a tab.
+  var qs = new URLSearchParams(location.search);
+  if (qs.get('tab')) put(L, 'panel.park.tab', qs.get('tab'));
+  if (qs.get('open')) { put(L, 'panel.park.tab', 'routes'); put(S, 'panel.park.route', qs.get('open')); }
+  if (qs.get('tab') || qs.get('open')) history.replaceState(null, '', location.pathname);
   showTab(get(L, 'panel.park.tab', 'routes'));
   setView(get(L, 'panel.park.view', 'list'));
   var keep = get(S, 'panel.park.route', null);
   if (keep) openRoute(keep);
+
+  // «Before you delete»: a form with data-impact asks the panel what the action does
+  // to people and shows it in a dialog that holds the real form (routers/admin_impact.py).
+  var dlg = document.createElement('dialog');
+  dlg.className = 'imp'; dlg.id = 'dlg-impact';
+  document.body.appendChild(dlg);
+  function loadImpact(url){
+    return fetch(url, {credentials: 'same-origin'}).then(function(r){ if (!r.ok) throw r; return r.text(); })
+      .then(function(html){ dlg.innerHTML = html; dlg.dataset.url = url; });
+  }
+  document.addEventListener('submit', function(e){
+    var f = e.target;
+    if (f.matches('form[data-impact]')) {
+      e.preventDefault();
+      loadImpact(f.getAttribute('data-impact')).then(function(){ if (!dlg.open) dlg.showModal(); })
+        .catch(function(){ if (confirm('Не удалось посчитать последствия. Всё равно выполнить?')) f.submit(); });
+    } else if (f.matches('#dlg-impact form.imp-inline')) {
+      e.preventDefault();
+      fetch(f.action, {method: 'POST', body: new FormData(f), credentials: 'same-origin'})
+        .then(function(){ return loadImpact(dlg.dataset.url); });
+    }
+  }, true);
+  dlg.addEventListener('input', function(e){
+    var inp = e.target, f = inp.closest('form[data-confirm-name]');
+    if (!f || !inp.matches('[data-confirm-input]')) return;
+    f.querySelector('button.btn-danger').disabled = inp.value.trim() !== f.getAttribute('data-confirm-name');
+  });
+  dlg.addEventListener('click', function(e){
+    e.stopPropagation();  // the page's click handler would close the route card
+    if (e.target.closest('[data-close]') || e.target === dlg) dlg.close();
+  });
 
   // Auto-refresh while a background rollout runs: reload once a running node
   // finishes, so its result (and the flash) appear without a manual refresh.

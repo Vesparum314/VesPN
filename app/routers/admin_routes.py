@@ -194,11 +194,24 @@ def admin_set_route_groups(
 
 
 @router.post("/admin/routes/{route_id}/delete")
-def admin_delete_route(request: Request, route_id: int, db: Session = Depends(get_db)):
-    if not require_staff(request, db):
+def admin_delete_route(request: Request, route_id: int, announce: str = Form(""),
+                       db: Session = Depends(get_db)):
+    staff = require_staff(request, db)
+    if not staff:
         return RedirectResponse("/", status_code=HTTP_303_SEE_OTHER)
     route = db.get(Route, route_id)
     if route:
+        if announce == "1" and route.groups:
+            # The «before you delete» dialog: tell the route's people for 3 days.
+            from datetime import datetime, timedelta, timezone
+
+            from ..models import Announcement
+
+            db.add(Announcement(
+                text=f"Маршрут «{route.name}» закрыт. Если устройство перестало подключаться — "
+                     f"добавьте новое на странице «Мои устройства» с другим маршрутом.",
+                active=True, created_by=staff.id, groups=list(route.groups),
+                expires_at=datetime.now(timezone.utc) + timedelta(days=3)))
         # SQLite doesn't enforce ON DELETE SET NULL — unlink devices by hand so
         # they show «маршрут не выбран» instead of pointing at a ghost.
         db.query(Device).filter(Device.route_id == route.id).update(
@@ -600,6 +613,28 @@ def admin_route_transit_priority(
     if route is None or link is None:
         return RedirectResponse("/admin/park", status_code=HTTP_303_SEE_OTHER)
     link.priority = max(0, int(priority))
+    db.commit()
+    db.refresh(route)
+    flash(request, f"«{route.name}»: порядок exit1 — {', '.join(t.name for t in route.transits)}", "success")
+    if route.gate_pool and route.pool_gates and not route.chain_problem \
+            and not pool_ops.gate_pool_problem(db, route.gate_pool_id):
+        start_relay_jobs(request, db, route.pool_gates, route.gate_pool.name)
+    return RedirectResponse("/admin/park", status_code=HTTP_303_SEE_OTHER)
+
+
+@router.post("/admin/routes/{route_id}/transits/{node_id}/move")
+def admin_route_transit_move(
+    request: Request, route_id: int, node_id: int, dir: str = Form("up"), db: Session = Depends(get_db)
+):
+    """«▲/▼» on the chain's exit1 list; the gates get the new order with their relay."""
+    from .admin_nodes import reorder
+
+    if not require_staff(request, db):
+        return RedirectResponse("/", status_code=HTTP_303_SEE_OTHER)
+    route = db.get(Route, route_id)
+    link = db.get(RouteTransit, (route_id, node_id)) if route else None
+    if route is None or link is None or not reorder(list(route.transit_links), link, dir):
+        return RedirectResponse("/admin/park", status_code=HTTP_303_SEE_OTHER)
     db.commit()
     db.refresh(route)
     flash(request, f"«{route.name}»: порядок exit1 — {', '.join(t.name for t in route.transits)}", "success")

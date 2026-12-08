@@ -892,6 +892,8 @@ class Announcement(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     text: Mapped[str] = mapped_column(Text, default="")
     active: Mapped[bool] = mapped_column(Boolean, default=True, server_default="1", index=True)
+    # Shown until then (None = until switched off by hand).
+    expires_at: Mapped["DateTime | None"] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped["DateTime"] = mapped_column(DateTime(timezone=True), server_default=func.now())
     created_by: Mapped[int | None] = mapped_column(
         ForeignKey("users.id", ondelete="SET NULL"), nullable=True
@@ -903,7 +905,13 @@ class Announcement(Base):
 
     def visible_to(self, user) -> bool:
         """A client sees this active announcement if it targets no group (everyone)
-        or shares at least one target group with the user."""
+        or shares at least one target group with the user — until it expires."""
+        if self.expires_at is not None:
+            from datetime import datetime, timezone
+
+            end = self.expires_at if self.expires_at.tzinfo else self.expires_at.replace(tzinfo=timezone.utc)
+            if end <= datetime.now(timezone.utc):
+                return False
         tg = self.groups
         if not tg:
             return True
@@ -1275,3 +1283,52 @@ def _node_gone(mapper, conn, target):  # noqa: ANN001
         .where((Route.pin_gate_id == target.id) | (Route.pin_transit_id == target.id))
         .values(chain_pinned=False, pin_gate_id=None, pin_transit_id=None)
     )
+    # its operations stay in the history under its name, without the id a new server may get
+    conn.execute(JobRun.__table__.update().where(JobRun.node_id == target.id).values(node_id=None))
+
+
+class JobRun(Base):
+    """A finished background operation on a server (app/jobs.py): what, when, how long,
+    how it ended and its steps — the «Последние операции» history and the source of
+    «обычно ~N» for the next run of the same kind. Kept JOB_RUNS_KEEP rows."""
+
+    __tablename__ = "job_runs"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    node_id: Mapped[int | None] = mapped_column(
+        ForeignKey("nodes.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    node_name: Mapped[str] = mapped_column(String(64), default="")
+    kind: Mapped[str] = mapped_column(String(32), default="")
+    state: Mapped[str] = mapped_column(String(16), default=JOB_DONE)  # done | error | stopped
+    message: Mapped[str] = mapped_column(Text, default="")
+    started_at: Mapped["DateTime"] = mapped_column(DateTime(timezone=True))
+    finished_at: Mapped["DateTime"] = mapped_column(DateTime(timezone=True), index=True)
+    steps_json: Mapped[str] = mapped_column(Text, default="[]")  # [{t, sec, state, note}]
+    tail_json: Mapped[str] = mapped_column(Text, default="[]")   # [[hh:mm:ss, line]]
+
+    @property
+    def steps(self) -> list[dict]:
+        try:
+            return json.loads(self.steps_json or "[]")
+        except ValueError:
+            return []
+
+    @property
+    def tail(self) -> list:
+        try:
+            return json.loads(self.tail_json or "[]")
+        except ValueError:
+            return []
+
+    @property
+    def seconds(self) -> int:
+        a, b = self.started_at, self.finished_at
+        if a is None or b is None:
+            return 0
+        if (a.tzinfo is None) != (b.tzinfo is None):
+            a, b = a.replace(tzinfo=None), b.replace(tzinfo=None)
+        return max(0, int((b - a).total_seconds()))
+
+
+JOB_RUNS_KEEP = 300
+JOB_STOPPED = "stopped"

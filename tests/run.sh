@@ -15,7 +15,7 @@ set -uo pipefail
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 IMG=${VESPN_TEST_IMAGE:-vespn-test}
 
-OFFLINE=(chains chains_ssh relay_plan race converge bot devices journal security speed traffic http)
+OFFLINE=(chains chains_ssh relay_plan race converge bot devices journal security speed traffic ui http)
 LIVE=(acme awg naive relay_daemon)
 
 live=0

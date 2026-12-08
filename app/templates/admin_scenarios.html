@@ -1,0 +1,155 @@
+{% extends "base.html" %}
+{% block title %}Сценарии — {{ brand }}{% endblock %}
+{% block content %}
+<style>
+  .scen{display:grid;grid-template-columns:repeat(auto-fit,minmax(250px,1fr));gap:12px;margin-bottom:18px}
+  .scen .card{display:flex;flex-direction:column;gap:6px;text-decoration:none;color:inherit}
+  .scen .card.on{border-color:var(--accent)}
+  .scen h3{font-size:18px}
+  .scen p{margin:0;color:var(--fg-soft);font-size:13.5px}
+  .wz{display:grid;grid-template-columns:210px minmax(0,1fr);border:1px solid var(--border-strong);border-radius:var(--radius);background:var(--panel)}
+  .wz-nav{border-right:1px solid var(--border);padding:14px 0;margin:0;list-style:none;counter-reset:w}
+  .wz-nav li{padding:9px 16px;display:flex;gap:10px;align-items:center;color:var(--muted);font-size:13.5px;counter-increment:w}
+  .wz-nav li::before{content:counter(w);width:22px;height:22px;display:grid;place-items:center;border:1px solid var(--border-strong);border-radius:6px;font-size:11px;font-weight:700}
+  .wz-nav li.done{color:var(--fg-soft)} .wz-nav li.done::before{content:"✓";color:var(--ok);border-color:var(--ok)}
+  .wz-nav li.cur{color:var(--accent);background:var(--accent-weak);box-shadow:inset 3px 0 0 var(--accent)}
+  .wz-nav li.cur::before{border-color:var(--accent);color:var(--accent)}
+  .wz-b{padding:18px 22px;display:flex;flex-direction:column;gap:14px;min-width:0}
+  .wz-b h2{font-size:20px}
+  .move{display:grid;grid-template-columns:1fr auto 1fr;gap:12px;align-items:stretch}
+  .move .box{border:1px solid var(--border);border-radius:var(--radius-sm);padding:10px 14px;background:var(--panel-2)}
+  .move .arr{align-self:center;font-size:20px;color:var(--accent)}
+  .move .nm{font-family:var(--font-mono);font-size:15px}
+  .move small{color:var(--muted);font-size:12px;display:block;margin-top:3px}
+  .chk{list-style:none;margin:0;padding:0;border:1px solid var(--border);border-radius:var(--radius-sm)}
+  .chk li{display:grid;grid-template-columns:22px minmax(0,1fr);gap:10px;padding:8px 12px;border-top:1px solid var(--border);font-size:13.5px}
+  .chk li:first-child{border-top:0}
+  .chk .mk{width:18px;height:18px;display:grid;place-items:center;font-size:11px;font-weight:700;border-radius:5px}
+  .chk .mk.ok{background:var(--ok-bg);color:var(--ok)} .chk .mk.warn{background:var(--warn-bg);color:var(--warn)} .chk .mk.no{background:var(--bad-bg);color:var(--bad)}
+  .chk small{display:block;color:var(--muted);font-size:12px}
+  .wz-b form.pick{display:flex;flex-direction:column;gap:10px;max-width:560px}
+  @media (max-width:820px){.wz{grid-template-columns:1fr}.wz-nav{display:flex;overflow-x:auto;border-right:0;border-bottom:1px solid var(--border);padding:0}.wz-nav li{white-space:nowrap}.move{grid-template-columns:1fr}.move .arr{justify-self:center;transform:rotate(90deg)}}
+</style>
+
+<a class="back" href="/admin/park">← В парк</a>
+<div class="head">
+  <div>
+    <h1>Сценарии</h1>
+    <div class="sub">Операции из нескольких шагов, где важен порядок. Сначала проверка: что будет с маршрутами и людьми, потом одна фоновая операция с проверкой после каждого шага.</div>
+  </div>
+</div>
+
+<div class="scen">
+  <a class="card{{ ' on' if kind == 'move' }}" href="/admin/scenarios?kind=move"><span class="k">сервер</span><h3>Перенести сервер</h3>
+    <p>Выход переходит в другой пул. Старые гейты перестают слать на него клиентов до смены ключей, новые — получают его только после успешной раскатки.</p></a>
+  <a class="card{{ ' on' if kind == 'replace' }}" href="/admin/scenarios?kind=replace"><span class="k">сервер</span><h3>Заменить выход</h3>
+    <p>Новый сервер встаёт в пул, проходит раскатку и проверку с гейтов — и только потом старый уходит из пула. Не прошёл — старый остаётся.</p></a>
+  <div class="card"><span class="k">маршрут</span><h3>Вывести маршрут</h3>
+    <p>Окно удаления в карточке маршрута показывает, кого заденет, даёт выдать людям другой маршрут и объявить им.</p>
+    <form method="get" action="/admin/park" style="display:flex;gap:6px;margin-top:auto">
+      <select name="open" aria-label="Маршрут" style="flex:1">{% for r in routes %}<option value="{{ r.id }}">{{ r.name }}</option>{% endfor %}</select>
+      <button class="btn btn-ghost btn-sm">Открыть</button></form></div>
+</div>
+
+<div class="wz">
+  <ol class="wz-nav">
+    <li class="{{ 'cur' if step == 1 else 'done' }}">Что и куда</li>
+    <li class="{{ 'cur' if step == 2 else ('done' if step > 2 else '') }}">Проверка и план</li>
+    <li class="{{ 'cur' if step == 4 else '' }}">Выполнение</li>
+  </ol>
+
+  {% if step == 1 %}
+  <div class="wz-b">
+    <h2>{{ 'Какой сервер куда' if kind == 'move' else 'Какой выход чем заменить' }}</h2>
+    <form method="get" action="/admin/scenarios" class="pick">
+      <input type="hidden" name="check" value="1"><input type="hidden" name="kind" value="{{ kind }}">
+      {% if kind == 'move' %}
+      <label>Сервер
+        <select name="node">{% for n in exits %}<option value="{{ n.id }}"{{ ' selected' if node and n.id == node.id }}>{{ n.name }} · {{ ('пул «' ~ pool_names.get(n.pool_id) ~ '»') if n.pool_id else 'без пула' }}</option>{% endfor %}</select></label>
+      <label>Новый пул выходов
+        <select name="pool">{% for ep in pools %}<option value="{{ ep.id }}"{{ ' selected' if pool and ep.id == pool.id }}>«{{ ep.name }}»{% if ep.routes %} → {{ ep.routes|map(attribute='name')|join(', ') }}{% else %} · без маршрута{% endif %}</option>{% endfor %}</select></label>
+      {% else %}
+      <label>Старый выход (уйдёт из пула)
+        <select name="replace">{% for n in exits if n.pool_id %}<option value="{{ n.id }}"{{ ' selected' if old and n.id == old.id }}>{{ n.name }} · пул «{{ pool_names.get(n.pool_id) }}»</option>{% endfor %}</select></label>
+      <label>Новый сервер (встанет на его место)
+        <select name="node">{% for n in exits %}<option value="{{ n.id }}"{{ ' selected' if node and n.id == node.id }}>{{ n.name }} · {{ ('пул «' ~ pool_names.get(n.pool_id) ~ '»') if n.pool_id else 'без пула' }}</option>{% endfor %}</select></label>
+      {% endif %}
+      <div><button class="btn btn-primary">Проверить</button> <span class="muted" style="font-size:12.5px">гейты нового пула попробуют достучаться до сервера — несколько секунд</span></div>
+    </form>
+  </div>
+
+  {% elif step == 2 %}
+  <div class="wz-b">
+    <h2>Проверка и план</h2>
+    <div class="move">
+      <div class="box"><span class="k">сейчас</span><div class="nm">{{ node.name }}</div>
+        <small>{% if pre['from'].pool %}пул «{{ pre['from'].pool }}»{% if pre['from'].routes %} → {{ pre['from'].routes|join(', ') }}{% endif %}{% else %}не в пуле{% endif %}</small></div>
+      <div class="arr" aria-hidden="true">→</div>
+      <div class="box"><span class="k">станет</span><div class="nm">пул «{{ pre.to.pool }}»</div>
+        <small>{{ pre.to.routes|join(', ') or 'без маршрута' }}{% if pre.to.gates %} · гейты {{ pre.to.gates|join(', ') }}{% endif %}{% if old %} · вместо {{ old.name }}{% endif %}</small></div>
+    </div>
+    <ul class="chk">
+      {% for c in pre.checks %}<li><span class="mk {{ c.state }}">{{ '✓' if c.state == 'ok' else ('!' if c.state == 'warn' else '✕') }}</span><span>{{ c.t }}{% if c.d %}<small>{{ c.d }}</small>{% endif %}</span></li>{% endfor %}
+    </ul>
+    <div><div class="k" style="margin-bottom:6px">Что сделает панель, по порядку</div>
+      <ol style="margin:0;padding-left:20px;color:var(--fg-soft);font-size:13.5px;line-height:1.7">{% for s in pre.plan %}<li>{{ s }}</li>{% endfor %}</ol>
+      <p class="muted" style="font-size:12.5px;margin:6px 0 0">Шаг не прошёл — операция остановится и скажет, в каком состоянии всё осталось. Остановить можно и вручную — перед следующим шагом.</p></div>
+    <form method="post" action="/admin/scenarios/run" class="row-actions" style="justify-content:flex-start">
+      <input type="hidden" name="node_id" value="{{ node.id }}"><input type="hidden" name="pool_id" value="{{ pool.id }}">
+      {% if old %}<input type="hidden" name="replace_id" value="{{ old.id }}">{% endif %}
+      <a class="btn btn-ghost" href="/admin/scenarios?kind={{ kind }}&node={{ node.id }}&pool={{ pool.id }}{{ '&replace=' ~ old.id if old }}">Назад</a>
+      <button class="btn btn-primary"{% if pre.blocking %} disabled title="сначала устраните ✕"{% endif %}>Запустить</button>
+      {% if pre.blocking %}<span class="c-bad" style="font-size:13px">Есть ✕ — запуск заблокирован</span>{% endif %}
+    </form>
+  </div>
+
+  {% else %}
+  <div class="wz-b">
+    <div class="row-actions" style="justify-content:space-between"><h2>Выполнение · {{ running.name }}</h2><span class="mono muted" id="sc-time"></span></div>
+    <div id="sc-body"><span class="muted">Загрузка…</span></div>
+    <div class="row-actions" style="justify-content:flex-start"><a class="btn btn-ghost" href="/admin/park">В парк</a></div>
+  </div>
+  {% endif %}
+</div>
+{% endblock %}
+
+{% block scripts %}
+{% if step == 4 %}
+<script>
+(function(){
+  var NODE = {{ running.id }}, body = document.getElementById('sc-body'), tm = document.getElementById('sc-time'), timer;
+  function esc(s){ var d = document.createElement('div'); d.textContent = s == null ? '' : String(s); return d.innerHTML; }
+  function li(s, i){
+    var mark = s.state === 'ok' ? '<span class="st ok">✓</span>' : s.state === 'bad' ? '<span class="st bad">✕</span>'
+      : s.state === 'run' ? '<span class="st run"></span>' : '<span class="st">' + (i + 1) + '</span>';
+    return '<li class="' + (s.state === 'todo' ? 'todo' : s.state === 'run' ? 'cur' : '') + '">' + mark + '<span>' + esc(s.t) +
+      (s.note ? '<small>' + esc(s.note) + '</small>' : '') + '</span><span class="d' + (s.slow ? ' slow' : '') + '">' + esc(s.sec || '') + '</span></li>';
+  }
+  function tick(){
+    fetch('/admin/ops?node=' + NODE, {credentials: 'same-origin'}).then(function(r){ return r.json(); }).then(function(d){
+      var r = (d.running || []).filter(function(x){ return x.node_id === NODE; })[0];
+      if (r) {
+        tm.textContent = r.elapsed + (r.usual ? ' · обычно ~' + r.usual : '');
+        body.innerHTML = '<ol class="steps2" style="border:1px solid var(--border);border-radius:var(--radius-sm)">' + r.steps.map(li).join('') + '</ol>' +
+          (r.tail.length ? '<div class="tail" style="margin:10px 0 0">' + r.tail.map(esc).join('\n') + '</div>' : '') +
+          (r.stop ? '<p class="muted">Остановится перед следующим шагом.</p>' : '<p><button class="btn btn-ghost btn-sm" type="button" id="sc-stop">Остановить после этого шага</button></p>');
+        var b = document.getElementById('sc-stop');
+        if (b) b.onclick = function(){ fetch('/admin/ops/' + NODE + '/stop', {method: 'POST', credentials: 'same-origin'}).then(tick); };
+        return;
+      }
+      var h = (d.history || [])[0];
+      clearInterval(timer);
+      if (!h) { body.innerHTML = '<span class="muted">Операция не найдена.</span>'; return; }
+      tm.textContent = h.dur;
+      var cls = h.state === 'done' ? 'callout ok' : (h.state === 'stopped' ? 'callout warn' : 'callout');
+      body.innerHTML = '<ol class="steps2" style="border:1px solid var(--border);border-radius:var(--radius-sm)">' +
+        h.steps.map(function(s, i){ return li({t: s.t, state: s.state, sec: s.sec + ' с', note: s.note}, i); }).join('') + '</ol>' +
+        '<div class="' + cls + '" style="margin-top:10px"><span><b>' + (h.state === 'done' ? 'Готово.' : h.state === 'stopped' ? 'Остановлено.' : 'Ошибка.') +
+        '</b> ' + esc(h.message) + '</span></div>';
+    }).catch(function(){});
+  }
+  tick(); timer = setInterval(tick, 3000);
+})();
+</script>
+{% endif %}
+{% endblock %}

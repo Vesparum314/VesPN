@@ -65,6 +65,42 @@
   </div>
 </div>
 
+{% if thr_rows %}
+<form method="post" action="/admin/speed/thresholds" class="panel" id="thr-form">
+  <div class="panel-h"><h2>Пороги и уведомления</h2>
+    <div class="row-actions"><button class="btn btn-ghost btn-sm" type="button" id="thr-suggest" title="10-й процентиль тяжёлых замеров за неделю, вниз до 5">Предложить по неделе</button>
+      <button class="btn btn-primary btn-sm">Сохранить</button></div></div>
+  <div class="sub" style="padding:10px 18px 0">Тревога в Telegram, если тяжёлый замер входа ниже порога несколько раз подряд (неудачный замер считается ниже). В отличие от «провалов» ниже — это ваш абсолютный пол, а не «вдвое ниже обычного». Пустой порог — без тревоги.</div>
+  <div class="tbl-wrap" style="padding:0 6px">
+  <table class="thr">
+    <thead><tr><th>Маршрут · вход · протокол</th><th>Тяжёлые за 7 дней, Мбит/с</th><th>Тревога, если ниже</th><th>Раз подряд</th><th>В Telegram</th></tr></thead>
+    <tbody>
+    {% for t in thr_rows %}{% set s = t.stats %}
+      <tr>
+        <td data-label="Вход"><span class="mono">{{ t.route.name }}</span> · {{ t.entry.name }} · {{ protocol_labels.get(t.proto, t.proto) }}
+          {% if t.alarm %}<span class="badge b-bad b-dot" title="с {{ t.alarm.since[:16].replace('T', ' ') }} UTC">ниже порога</span>{% endif %}</td>
+        <td data-label="За неделю" class="mono">{% if s.n %}обычно <b>{{ '%.0f' % s.median }}</b> · худшие 10% <b>{{ '%.0f' % s.p10 }}</b> <span class="muted">· мин {{ '%.0f' % s.min }} · {{ s.n }} зам.</span>{% else %}<span class="muted">замеров за неделю нет</span>{% endif %}</td>
+        <td data-label="Порог"><input name="mbps_{{ t.key }}" inputmode="decimal" value="{{ ('%g' % t.thr.mbps) if t.thr else '' }}" data-suggest="{{ ('%g' % s.suggest) if s.suggest else '' }}" placeholder="—" style="width:76px" aria-label="Порог, Мбит/с"></td>
+        <td data-label="Подряд"><input name="n_{{ t.key }}" type="number" min="1" max="10" value="{{ t.thr.n if t.thr else 2 }}" style="width:60px" aria-label="Сколько раз подряд"></td>
+        <td data-label="Telegram"><input type="checkbox" name="tg_{{ t.key }}" value="1" style="width:auto"{% if not t.thr or t.thr.tg %} checked{% endif %} aria-label="Слать в Telegram"></td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  </div>
+  <div class="panel-b thr-opts" style="display:flex;gap:10px 22px;flex-wrap:wrap;align-items:center;font-size:13.5px;border-top:1px solid var(--border)">
+    <label><input type="checkbox" name="quiet_on" value="1" style="width:auto"{% if thr_opts.quiet %} checked{% endif %}> тихие часы
+      <input name="quiet" value="{{ thr_opts.quiet or '01:00-08:00' }}" style="width:110px" class="mono" aria-label="Тихие часы"> МСК</label>
+    <label>повтор по тому же входу не чаще раза в <input name="repeat_h" type="number" min="1" max="48" value="{{ thr_opts.repeat_h }}" style="width:60px"> ч</label>
+    <label><input type="checkbox" name="recovery" value="1" style="width:auto"{% if thr_opts.recovery %} checked{% endif %}> сообщать о восстановлении</label>
+  </div>
+  <div class="panel-b" style="border-top:1px solid var(--border)">
+    <div class="k" style="margin-bottom:6px">Если бы эти пороги стояли неделю назад <span class="muted" style="text-transform:none;letter-spacing:0;font-weight:400">— пересчитывается при изменении</span></div>
+    <div id="thr-whatif" class="muted" style="font-size:13.5px">Считаю…</div>
+  </div>
+</form>
+{% endif %}
+
 <div class="panel">
   <div class="panel-h"><h2>Маршруты</h2></div>
   <div class="panel-b">
@@ -141,4 +177,30 @@
     <p class="hint">Steal — доля процессорного времени, которую забирают соседи по физическому серверу у хостера: выше 10% — заметно, выше 30% — тормозит. «Повторы» — доля повторно отправленных TCP-сегментов у живых соединений: по клиентам — участок клиент → гейт, по соседнему серверу — канал между серверами, «в интернет» — канал выхода.</p>
   </div>
 </div>
+{% endblock %}
+{% block scripts %}
+<script>
+(function(){
+  var f = document.getElementById('thr-form'), out = document.getElementById('thr-whatif'), t;
+  if (!f) return;
+  function esc(s){ var d = document.createElement('div'); d.textContent = s; return d.innerHTML; }
+  function recalc(){
+    fetch('/admin/speed/whatif', {method: 'POST', body: new FormData(f), credentials: 'same-origin'})
+      .then(function(r){ return r.json(); }).then(function(d){
+        if (!d.rows.length) { out.textContent = 'За неделю ни одной тревоги не было бы.'; return; }
+        out.innerHTML = '<table class="hist"><thead><tr><th>Когда, МСК</th><th>Вход</th><th>Замеры, Мбит/с</th><th>Длилось</th></tr></thead><tbody>' +
+          d.rows.slice(0, 20).map(function(r){ return '<tr><td class="mono">' + esc(r.at) + (r.quiet ? ' <small>тихие часы</small>' : '') + '</td><td>' + esc(r.label) +
+            '</td><td class="mono">' + esc(r.vals) + '</td><td class="mono">' + esc(r.dur) + '</td></tr>'; }).join('') + '</tbody></table>' +
+          '<p class="muted" style="margin:6px 0 0">Тревог за неделю: ' + d.sent + (d.quiet ? ' · в тихие часы ещё ' + d.quiet + ' (ушли бы утром)' : '') + '</p>';
+      }).catch(function(){ out.textContent = 'Не удалось посчитать.'; });
+  }
+  f.addEventListener('input', function(){ clearTimeout(t); t = setTimeout(recalc, 400); });
+  f.addEventListener('change', function(){ clearTimeout(t); t = setTimeout(recalc, 100); });
+  document.getElementById('thr-suggest').addEventListener('click', function(){
+    f.querySelectorAll('input[data-suggest]').forEach(function(i){ if (i.getAttribute('data-suggest')) i.value = i.getAttribute('data-suggest'); });
+    recalc();
+  });
+  recalc();
+})();
+</script>
 {% endblock %}

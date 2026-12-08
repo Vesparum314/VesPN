@@ -30,14 +30,19 @@ def dashboard(request: Request, db: Session = Depends(get_db)):
         return RedirectResponse("/login", status_code=HTTP_303_SEE_OTHER)
     # Per protocol: the routes a new device can get right now (on, not blocked).
     by_proto = _new_device_routes(db, user)
+    from .. import monitor
+
+    states = monitor.client_states(db)
     acc: dict = {}
     cards = []
     for d in user.devices:
         rs = pool_ops.device_routes(db, d, acc)
-        cards.append({"d": d, "routes": rs, "access": bool(rs)})
+        cards.append({"d": d, "routes": rs, "access": bool(rs), "live": device_live(d, rs, states)})
     return render(
         request, "dashboard.html",
         user=user, cards=cards, protocols=PROTOCOLS, protocol_labels=PROTOCOL_LABELS,
+        outages=_outages(cards, states, by_proto), route_states={
+            r.name: states.get(r.id, "ok").split("_")[0] for rs in by_proto.values() for r in rs},
         service_ready=bool(by_proto), by_proto={p: [r.name for r in rs] for p, rs in by_proto.items()},
         route_ids={r.name: r.id for rs in by_proto.values() for r in rs},
         desc=appconfig.proto_desc(db),
@@ -46,6 +51,43 @@ def dashboard(request: Request, db: Session = Depends(get_db)):
               for a in db.query(ClientApp).filter_by(enabled=True)
               .order_by(ClientApp.position, ClientApp.id).all()],
     )
+
+
+def device_live(d, routes: list[Route], states: dict[int, str]) -> dict | None:
+    """How a device works right now, by the last fresh check: {state: ok|warn|bad,
+    text, ack}. A device on a subscription works while any of its routes does; a
+    single-link one only through its own route. None = nothing known."""
+    if not states or not routes:
+        return None
+    st = {r.id: states.get(r.id, "ok") for r in routes}
+    if d.pinned or d.sub_fetched_at is None:
+        s = st.get(d.route_id) if d.route_id in st else st[routes[0].id]
+        base, ack = s.split("_")[0], s.endswith("_ack")
+        text = {"ok": "работает", "warn": "работает с перебоями", "bad": "маршрут сейчас не работает"}[base]
+        return {"state": base, "text": text + (" — уже чиним" if ack and base != "ok" else ""), "ack": ack}
+    good = [rid for rid, s in st.items() if not s.startswith("bad")]
+    if not good:
+        ack = any(s.endswith("_ack") for s in st.values())
+        return {"state": "bad", "text": "все маршруты сейчас не работают" + (" — уже чиним" if ack else ""), "ack": ack}
+    if len(good) < len(st):
+        return {"state": "ok", "text": f"работает · доступно маршрутов: {len(good)} из {len(st)}", "ack": False}
+    return {"state": "ok", "text": "работает", "ack": False}
+
+
+def _outages(cards: list[dict], states: dict[int, str], by_proto: dict) -> list[dict]:
+    """Banners for routes that are down and carry this user's single-link devices:
+    [{route, ack, devices: [names], alt: [route names that work]}]."""
+    out: dict[int, dict] = {}
+    for c in cards:
+        d, live = c["d"], c["live"]
+        if not live or live["state"] != "bad" or not (d.pinned or d.sub_fetched_at is None) or d.route is None:
+            continue
+        o = out.setdefault(d.route_id, {"route": d.route.name, "ack": states.get(d.route_id, "").endswith("_ack"),
+                                        "devices": [], "alt": []})
+        o["devices"].append(d.name)
+        o["alt"] = sorted({r.name for rs in by_proto.values() for r in rs
+                           if r.id != d.route_id and not states.get(r.id, "ok").startswith("bad")})
+    return list(out.values())
 
 
 def _new_device_routes(db: Session, user: User) -> dict[str, list[Route]]:
@@ -199,9 +241,16 @@ def device_config(request: Request, device_id: int, db: Session = Depends(get_db
         sub = sub_ops.sub_url(device, str(request.base_url))
         sub_qr = qr_data_uri(sub)
         sub_items = sub_ops.entries(db, device)
+    from .. import monitor
+
+    states = monitor.client_states(db)
+    live = device_live(device, routes_now, states)
+    alt = [r.name for r in _new_device_routes(db, user).get(device.protocol, [])
+           if r.id != device.route_id and not states.get(r.id, "ok").startswith("bad")]
     return render(
         request, "device.html",
         user=user, device=device, route=route, cfg=cfg, qr=qr, error=error,
+        live=live, alt_routes=alt,
         is_awg=(device.protocol == PROTO_AWG), is_naive=(device.protocol == PROTO_NAIVE),
         paused=bool(route and route.has(device.protocol) and not route.serves(device.protocol)),
         ios_conf=ios_conf, ios_qr=ios_qr,

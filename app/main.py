@@ -29,6 +29,8 @@ from .routers import (
     admin_monitoring,
     admin_users,
     admin_content,
+    admin_impact,
+    admin_ops,
 )
 from .security import current_user, hash_password
 from .web import BASE_DIR, THEME_STATIC, log, templates  # noqa: F401  (templates: tests use it)
@@ -147,3 +149,5 @@ app.include_router(admin_park.router)
 app.include_router(admin_monitoring.router)
 app.include_router(admin_users.router)
 app.include_router(admin_content.router)
+app.include_router(admin_impact.router)
+app.include_router(admin_ops.router)

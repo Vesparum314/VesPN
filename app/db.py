@@ -216,6 +216,10 @@ def _add_columns() -> None:
             conn.exec_driver_sql("ALTER TABLE routes ADD COLUMN pin_transit_id INTEGER")
         if "chain_port" not in cols("route_protocols"):
             conn.exec_driver_sql("ALTER TABLE route_protocols ADD COLUMN chain_port INTEGER")
+        # An announcement may end by itself (the «before you delete» dialog posts one
+        # for a few days).
+        if "expires_at" not in cols("announcements"):
+            conn.exec_driver_sql("ALTER TABLE announcements ADD COLUMN expires_at DATETIME")
 
 
 def _migrate_route_gates() -> None:

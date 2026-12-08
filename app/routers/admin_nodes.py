@@ -226,6 +226,51 @@ def admin_delete_node(request: Request, node_id: int, db: Session = Depends(get_
     return RedirectResponse("/admin/park", status_code=HTTP_303_SEE_OTHER)
 
 
+def reorder(items: list, item, direction: str) -> bool:
+    """Move `item` one place up/down in `items` (objects with .priority), renumbering
+    10, 20, 30… so the order is explicit. False if it can't move."""
+    items = sorted(items, key=lambda x: (x.priority, getattr(x, "id", None) or getattr(x, "node_id", 0)))
+    i = items.index(item)
+    j = i - 1 if direction == "up" else i + 1
+    if not 0 <= j < len(items):
+        return False
+    items[i], items[j] = items[j], items[i]
+    for k, x in enumerate(items):
+        x.priority = (k + 1) * 10
+    return True
+
+
+@router.post("/admin/nodes/{node_id}/move")
+def admin_move_node(request: Request, node_id: int, dir: str = Form("up"), db: Session = Depends(get_db)):
+    """«▲/▼»: the order of an exit in its pool (main, reserve 1, …) or of a gate in its
+    gate pool (which one the panel manages exits through first). An exit's new order
+    reaches the gates with their relay — rebuilt right away."""
+    if not require_staff(request, db):
+        return RedirectResponse("/", status_code=HTTP_303_SEE_OTHER)
+    node = db.get(Node, node_id)
+    if node is None:
+        return RedirectResponse("/admin/park", status_code=HTTP_303_SEE_OTHER)
+    if node.role == ROLE_EXIT and node.pool_id:
+        sib = db.query(Node).filter(Node.pool_id == node.pool_id).all()
+    elif node.role != ROLE_EXIT and node.gate_pool_id:
+        sib = db.query(Node).filter(Node.gate_pool_id == node.gate_pool_id).all()
+    else:
+        return RedirectResponse("/admin/park", status_code=HTTP_303_SEE_OTHER)
+    if not reorder(sib, node, dir):
+        return RedirectResponse("/admin/park", status_code=HTTP_303_SEE_OTHER)
+    db.commit()
+    order = ", ".join(n.name for n in sorted(sib, key=lambda n: n.priority))
+    flash(request, f"Порядок: {order}", "success")
+    if node.role == ROLE_EXIT:
+        from ..models import Route
+
+        for r in db.query(Route).filter(Route.pool_id == node.pool_id, Route.chain.is_(False),
+                                        Route.gate_pool_id.isnot(None)):
+            if not pool_ops.gate_pool_problem(db, r.gate_pool_id):
+                start_relay_jobs(request, db, r.pool_gates, r.gate_pool.name)
+    return RedirectResponse("/admin/park", status_code=HTTP_303_SEE_OTHER)
+
+
 @router.post("/admin/nodes/{node_id}/priority")
 def admin_set_node_priority(
     request: Request, node_id: int, priority: int = Form(100), db: Session = Depends(get_db)

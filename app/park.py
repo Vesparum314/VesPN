@@ -238,3 +238,60 @@ def attention(routes: list[Route], gate_pools: list[GatePool], orphans: list[Nod
                     "actions": [{"label": "Разложить по пулам", "tab": "servers"}]})
     out.sort(key=lambda x: 0 if x["sev"] == "bad" else 1)
     return out
+
+
+_WORSE = {"off": -1, "ok": 0, "warn": 1, "bad": 2}
+
+
+def monitor_view(snap: dict | None, routes: list[Route], health: dict[int, dict]) -> dict:
+    """What the last monitor check adds to «Парк» (app/monitor.py):
+    states {route id: ok|warn|bad|off} — the worse of setup health and the live check;
+    diag {route id: card}; paths {route id: [{gate, ok, why, hops: [{name, ok}], tail}]}
+    — the client path through each entry gate; exit1 {route id: [server names every
+    gate of the chain sees]}; dead — exits nobody sees; at — when it was checked."""
+    from . import monitor
+
+    snap = snap or {}
+    live = monitor.route_states(snap)
+    states = {}
+    for r in routes:
+        h = health.get(r.id, {}).get("state", "ok")
+        m = live.get(r.id, "ok")
+        states[r.id] = h if h == "off" or _WORSE[h] >= _WORSE[m] else m
+    diag = {d["route_id"]: d for d in snap.get("diagnoses") or [] if d.get("route_id")}
+    m = snap.get("matrix") or {}
+    tails = {t["route"]: t for t in m.get("tails", [])}
+    paths: dict[int, list[dict]] = {}
+    for e in snap.get("routes", []):
+        rid = e.get("route_id")
+        if rid is None:
+            continue
+        ok = bool(e.get("gate_up") and e.get("active"))
+        act = e.get("active") or []
+        hops = [{"name": x["name"], "ok": x.get("vless_ok"), "on": x["name"] in act} for x in e.get("exits", [])]
+        if e.get("unknown"):
+            why = e["unknown"]
+        elif not e.get("reach", True):
+            why = "гейт недоступен с хаба"
+        elif e.get("daemon") != "active":
+            why = f"релей-демон: {e.get('daemon') or '?'}"
+        elif not act:
+            why = "не видит ни одного " + ("exit1" if e.get("chain") else "выхода")
+        else:
+            why = ""
+        t = tails.get(e.get("route")) if e.get("chain") else None
+        paths.setdefault(rid, []).append({"gate": e.get("gate"), "ok": ok, "unknown": bool(e.get("unknown")),
+                                          "why": why, "hops": hops, "exit2": e.get("exit2"),
+                                          "tail": t.get("ok") if t else None})
+    cells = m.get("cells") or {}
+    exit1: dict[int, list[str]] = {}
+    for r in routes:
+        if not r.chain or not r.gates:
+            continue
+        mine = {t.id for t in r.transits} | ({r.exit2.id} if r.exit2 else set())
+        exit1[r.id] = [c["name"] for c in m.get("exits", [])
+                       if c["id"] not in mine and c.get("alive")
+                       and all(((cells.get(str(g.id)) or {}).get(str(c["id"])) or [None])[0] for g in r.gates)]
+    dead = [c["name"] for c in m.get("exits", []) if c["kind"] != "free" and not c.get("alive")]
+    return {"states": states, "diag": diag, "paths": paths, "exit1": exit1, "dead": dead,
+            "at": snap.get("at"), "has": bool(snap)}

@@ -62,7 +62,23 @@ def admin_park(request: Request, db: Session = Depends(get_db)):
     for r in routes:
         for t in (r.transits if r.chain else []):
             chains_of.setdefault(t.id, []).append(r.name)
+    from .. import monitor
+
+    mon = park.monitor_view(monitor.get_state(db), routes, health)
+    on = [r for r in routes if r.enabled]
+    summary = {
+        "routes_on": len(on),
+        "routes_ok": sum(1 for r in on if mon["states"][r.id] == "ok"),
+        "routes_bad": [r.name for r in on if mon["states"][r.id] == "bad"],
+        "exits": len(exits_all),
+        "synced": sum(1 for n in exits_all if n.sync_state == "synced"),
+        "pending": sum(1 for n in exits_all if n.sync_state == "pending" and (n.pool_id or n.id in transit_ids)),
+        "drifted": sum(1 for n in exits_all if n.sync_state in ("drifted", "unreachable")),
+        "jobs": sum(1 for n in all_nodes if n.job_running),
+        "problems": sum(1 for r in routes if mon["states"][r.id] in ("warn", "bad")),
+    }
     return render(request, "admin_park.html", user=admin, routes=routes, orphans=orphans,
+                  mon=mon, summary=summary,
                   exits_all=exits_all, exit2_free=exit2_free, pool_names=pool_names,
                   transit_ids=transit_ids, chains_of=chains_of,
                   free_gates=free_gates, gate_pools=gate_pools, groups=groups,

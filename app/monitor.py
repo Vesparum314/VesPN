@@ -159,6 +159,7 @@ def run_checks(db: Session) -> dict:
     """Probe everything, store + return the snapshot. Opens ONE direct SSH session
     per gate (Hub→gate — the only direct connection the panel makes) and reaches
     every exit from its gate, so no direct Hub→exit link is ever created."""
+    prev = get_state(db) or {}
     snap: dict = {"at": _now_iso(), "nodes": [], "routes": [], "problems": []}
     routes = db.query(Route).order_by(Route.name).all()
     all_nodes = db.query(Node).order_by(Node.id).all()
@@ -305,6 +306,7 @@ def run_checks(db: Session) -> dict:
                     unknown += 1
                 snap["routes"].append({
                     "route": r.name, "gate": gate.name,
+                    "route_id": r.id, "gate_id": gate.id, "reach": g is not None,
                     "gate_up": gate_up, "daemon": view.get("daemon"),
                     "active": active,
                     "healthy": [names.get(ip, ip) for ip in view.get("healthy", [])],
@@ -327,6 +329,22 @@ def run_checks(db: Session) -> dict:
                     )
             if working == 0 and unknown == 0:
                 snap["problems"].append(f"маршрут «{r.name}»: НИ ОДНОГО рабочего гейта — маршрут лежит")
+
+        # --- who sees whom: every gate × every exit (the «Связность» matrix) ---
+        try:
+            snap["matrix"] = _matrix(db, routes, all_nodes, pools, gate_g, snap)
+        except Exception as e:  # the matrix is a hint for the admin, never a reason to fail
+            snap["matrix"] = {"error": _why(e)}
+
+    try:
+        snap["diagnoses"] = diagnose(db, snap, prev)
+    except Exception as e:
+        import logging
+
+        logging.getLogger("vpnpanel.monitor").exception("diagnose failed")
+        snap["diagnoses"] = []
+        snap["diagnose_error"] = _why(e)
+    _clear_acks(db, snap)
 
     _record_transitions(db, mgmt_state, HIST_MGMT)
     _record_transitions(db, client_state, HIST_CLIENT)
@@ -403,6 +421,7 @@ def _check_chain(r: Route, gate_g, exit_g, snap: dict, client_state: dict[int, b
             unknown += 1
         snap["routes"].append({
             "route": r.name, "gate": gate.name, "chain": True,
+            "route_id": r.id, "gate_id": gate.id, "reach": g is not None,
             "exit2": ex2.name if ex2 else None,
             "gate_up": gate_up, "daemon": view.get("daemon"),
             "active": [names.get(ip, ip) for ip in view.get("active", [])],
@@ -423,6 +442,494 @@ def _check_chain(r: Route, gate_g, exit_g, snap: dict, client_state: dict[int, b
             snap["problems"].append(f"{where}: флаппинг exit1 ({view['flaps_1h']} переключений/час)")
     if working == 0 and unknown == 0:
         snap["problems"].append(f"цепочка «{r.name}»: НИ ОДНОГО рабочего гейта — маршрут лежит")
+
+
+_SAFE_HOST = re.compile(r"^[A-Za-z0-9.:\-]+$")
+
+
+def _probe_many(g, targets: list[tuple[str, int]], timeout: int = 4) -> dict[tuple[str, int], bool]:
+    """TCP-connect probes of many (host, port) FROM the gate in ONE command, all in
+    parallel — a gate × every exit costs one round trip and ~`timeout` seconds. A
+    target missing from the answer (odd shell, old fake in tests) falls back to
+    `_probe_tcp` one by one."""
+    targets = [(h, int(p)) for h, p in dict.fromkeys(targets) if _SAFE_HOST.match(h or "")]
+    out: dict[tuple[str, int], bool] = {}
+    if not targets:
+        return out
+    script = " ".join(
+        f"(timeout {timeout} bash -c '</dev/tcp/{h}/{p}' 2>/dev/null && echo 'T {h} {p} OPEN' || echo 'T {h} {p} DOWN') &"
+        for h, p in targets) + " wait"
+    try:
+        _rc, text, _ = g.run(script, timeout=timeout + 15)
+        for line in (text or "").splitlines():
+            parts = line.split()
+            if len(parts) == 4 and parts[0] == "T" and parts[2].isdigit():
+                out[(parts[1], int(parts[2]))] = parts[3] == "OPEN"
+    except Exception:
+        pass
+    for t in targets:
+        if t not in out:
+            out[t] = _probe_tcp(g, t[0], t[1], timeout)
+    return out
+
+
+def _matrix(db: Session, routes: list[Route], all_nodes: list[Node], pools: dict, gate_g, snap: dict) -> dict:
+    """Every gate × every exit on the exit's traffic port, probed from the gate.
+
+    Cells a route actually uses («served») explain why it is down; the others show
+    the way out — which exit a gate CAN reach. Exits are probed on their pool's
+    traffic port (VLESS, else NaiveProxy 443), an exit1 that serves only chains on a
+    chain port, a server no route uses on its SSH port (is the host reachable at all).
+    A chain's exit2 is never reached from a gate, so it isn't a column; the line
+    exit1 → exit2 comes from the management check (`tails`)."""
+    from .models import GatePool
+
+    gp_names = {gp.id: gp.name for gp in db.query(GatePool).all()}
+    chain_pools = {r.pool_id for r in routes if r.chain and r.pool_id}
+    plain_routes: dict[int, list[Route]] = {}
+    for r in routes:
+        if not r.chain and r.pool_id:
+            plain_routes.setdefault(r.pool_id, []).append(r)
+    chain_port: dict[int, tuple[int, str]] = {}
+    for r in routes:
+        if not r.chain:
+            continue
+        tcp = [rp for rp in r.protos_sorted if rp.enabled and rp.chain_port and rp.protocol != "awg"]
+        for t in r.transits:
+            if tcp:
+                chain_port.setdefault(t.id, (int(tcp[0].chain_port), "цепочка"))
+    served: set[tuple[int, int]] = set()
+    gate_routes: dict[int, list[str]] = {}
+    for r in routes:
+        if not r.enabled or not r.pool:
+            continue
+        hops = r.active_transits if r.chain else r.pool.members
+        for g in r.gates:
+            gate_routes.setdefault(g.id, []).append(r.name)
+            for x in hops:
+                served.add((g.id, x.id))
+
+    gates = sorted((n for n in all_nodes if n.role == ROLE_GATE and n.gate_pool_id),
+                   key=lambda n: (gp_names.get(n.gate_pool_id, ""), n.priority, n.id))
+    cols = []
+    for n in all_nodes:
+        if n.role != ROLE_EXIT or n.pool_id in chain_pools:
+            continue
+        if plain_routes.get(n.pool_id):
+            p = pools.get(n.pool_id)
+            if p is not None and "vless" in p.protocols:
+                port, label = p.vless_port, "VLESS"
+            elif p is not None and "naive" in p.protocols:
+                port, label = 443, "Naive"
+            else:
+                port, label = n.ssh_port or 22, "SSH"
+            kind = "exit"
+        elif n.id in chain_port:
+            (port, label), kind = chain_port[n.id], "exit1"
+        else:
+            port, label, kind = n.ssh_port or 22, "SSH", "free"
+        p = pools.get(n.pool_id)
+        cols.append({"id": n.id, "name": n.name, "kind": kind, "host": n.public_host,
+                     "pool": p.name if p else None, "port": int(port), "label": label,
+                     "exit1": n.id in chain_port})
+    order = {"exit": 0, "exit1": 1, "free": 2}
+    cols.sort(key=lambda c: (order[c["kind"]], c["pool"] or "", c["name"]))
+
+    cells: dict[str, dict[str, list]] = {}
+    rows = []
+    for gate in gates:
+        g = gate_g(gate)
+        res = _probe_many(g, [(c["host"], c["port"]) for c in cols]) if g is not None and cols else {}
+        cells[str(gate.id)] = {
+            str(c["id"]): [res.get((c["host"], c["port"])) if g is not None else None,
+                           (gate.id, c["id"]) in served]
+            for c in cols
+        }
+        rows.append({"id": gate.id, "name": gate.name, "pool": gp_names.get(gate.gate_pool_id),
+                     "routes": gate_routes.get(gate.id, []), "reach": g is not None})
+    mgmt = {n["name"]: n.get("mgmt_ok") for n in snap.get("nodes", [])}
+    for c in cols:
+        seen = sum(1 for row in cells.values() if row[str(c["id"])][0])
+        c["seen"] = seen
+        c["alive"] = bool(seen) or mgmt.get(c["name"]) is True
+        c.pop("host", None)
+    tails = []
+    nodes_by_name = {n["name"]: n for n in snap.get("nodes", [])}
+    for r in routes:
+        if r.chain and r.exit2 is not None and r.transits:
+            e2 = nodes_by_name.get(r.exit2.name, {})
+            tails.append({"route": r.name, "exit1": [t.name for t in r.active_transits],
+                          "exit2": r.exit2.name, "ok": e2.get("mgmt_ok"), "via": e2.get("via", "")})
+    return {"gates": rows, "exits": cols, "cells": cells, "tails": tails}
+
+
+# --- what's broken and why (the cards on top of «Мониторинг») ------------------
+KIND_LABEL = {
+    "link": "гейт не видит выход",
+    "exit": "выходы не отвечают",
+    "relay": "релей на гейте не работает",
+    "gate": "гейт недоступен с хаба",
+    "unknown": "не проверено",
+    "flap": "выход переключается",
+    "transit": "транзит на exit1",
+    "chain": "цепочка не собрана",
+    "server": "сервер не отвечает",
+    "nogate": "нет гейта",
+}
+_CAUSE_ORDER = ("link", "exit", "relay", "gate")
+
+
+def _gates_word(n: int) -> str:
+    return "гейте" if n % 10 == 1 and n % 100 != 11 else "гейтах"
+
+
+def _join(names) -> str:
+    names = list(dict.fromkeys(names))
+    return ", ".join(names)
+
+
+def diagnose(db: Session, snap: dict, prev: dict | None = None) -> list[dict]:
+    """Turn the raw checks into cards: one per broken route (why, who is hit, what to
+    do) and one per server that answers nobody. Each card:
+    {key, sev: bad|warn|info, kind, kind_label, title, chain, text, since, route_id,
+     node_id, impact, actions: [{label, href} | {label, post, fields}], hint}.
+    `since` survives from the previous snapshot while the card's key stays."""
+    from . import impact as impact_ops
+
+    m = snap.get("matrix") or {}
+    cells = m.get("cells") or {}
+    cols = {c["name"]: c for c in m.get("exits", [])}
+    gate_name = {g["id"]: g["name"] for g in m.get("gates", [])}
+    mgmt = {n["name"]: n for n in snap.get("nodes", [])}
+
+    def cell(gid, eid):
+        return ((cells.get(str(gid)) or {}).get(str(eid)) or [None, False])[0]
+
+    def seen_by(name: str, but: set[int]) -> list[str]:
+        c = cols.get(name)
+        if not c:
+            return []
+        return [gate_name.get(int(gid), "?") for gid, row in cells.items()
+                if int(gid) not in but and (row.get(str(c["id"])) or [None])[0]]
+
+    def alive_elsewhere(name: str, gid: int) -> bool:
+        return bool(seen_by(name, {gid})) or (mgmt.get(name) or {}).get("mgmt_ok") is True
+
+    entries: dict[int, list[dict]] = {}
+    for e in snap.get("routes", []):
+        if e.get("route_id") is not None:
+            entries.setdefault(e["route_id"], []).append(e)
+
+    routes = db.query(Route).order_by(Route.name).all()
+    status: dict[int, dict] = {}
+    for r in routes:
+        es = entries.get(r.id) or []
+        ok, unk, bad = [], [], []
+        for e in es:
+            if e.get("gate_up") and e.get("active"):
+                ok.append(e)
+            elif e.get("unknown") and e.get("reach", True):
+                unk.append(e)
+            elif not e.get("reach", True):
+                bad.append((e, "gate"))
+            elif e.get("daemon") != "active":
+                bad.append((e, "relay"))
+            else:
+                names = [x["name"] for x in e.get("exits", [])]
+                bad.append((e, "link" if any(alive_elsewhere(n, e["gate_id"]) for n in names) else "exit"))
+        status[r.id] = {"ok": ok, "unk": unk, "bad": bad, "all": es}
+    working = {rid for rid, s in status.items() if s["ok"]}
+
+    out: list[dict] = []
+    for r in routes:
+        if not r.enabled or r.pool is None:
+            continue
+        key = f"route:{r.id}"
+        if r.chain and r.chain_problem:
+            out.append({"key": key, "sev": "bad", "kind": "chain", "title": r.name, "chain": True,
+                        "route_id": r.id, "text": f"Цепочка не собрана: {r.chain_problem}. Гейты её не пересылают.",
+                        "actions": [{"label": "Открыть маршрут", "href": f"/admin/park?open={r.id}"}]})
+            continue
+        st = status.get(r.id)
+        if not st or not st["all"]:
+            continue
+        ok, unk, bad, es = st["ok"], st["unk"], st["bad"], st["all"]
+        notes = []
+        for e in es:
+            for x in e.get("exits", []):
+                if x.get("transit") not in (None, "", "active"):  # "" = not read
+                    notes.append(f"на exit1 {x['name']} транзит не работает ({x['transit']})")
+        notes = list(dict.fromkeys(notes))  # one line per exit1, not per gate
+        if not bad:
+            flaps = [e for e in ok if (e.get("flaps_1h") or 0) >= FLAP_ALERT]
+            if unk and not ok:
+                out.append({"key": key, "sev": "info", "kind": "unknown", "title": r.name, "chain": r.chain,
+                            "route_id": r.id, "text": "Состояние релея не прочитано: " + _join(
+                                f"{e['gate']} ({e['unknown']})" for e in unk) + ". Тревоги нет — проверка повторится.",
+                            "actions": []})
+            elif flaps:
+                out.append({"key": key, "sev": "warn", "kind": "flap", "title": r.name, "chain": r.chain,
+                            "route_id": r.id, "text": _join(f"{e['gate']}: {e['flaps_1h']} переключений за час"
+                                                            for e in flaps)
+                            + ". Выход то виден, то нет — клиентов может перебрасывать.", "actions": [
+                                {"label": "Открыть маршрут", "href": f"/admin/park?open={r.id}"}]})
+            elif notes:
+                out.append({"key": key, "sev": "warn", "kind": "transit", "title": r.name, "chain": True,
+                            "route_id": r.id, "text": _join(notes) + ".", "actions": [
+                                {"label": "Применить", "post": f"/admin/routes/{r.id}/apply"}]})
+            continue
+
+        sev = "bad" if not ok and not unk else "warn"
+        causes = [c for c in _CAUSE_ORDER if any(cc == c for _, cc in bad)]
+        kind = causes[0]
+        parts: list[str] = []
+        if ok:
+            parts.append(f"Через {_join(e['gate'] for e in ok)} всё в порядке.")
+        bad_gate_ids = {e["gate_id"] for e, _ in bad}
+        link = [(e, c) for e, c in bad if c == "link"]
+        if link:
+            unseen = _join(x["name"] for e, _ in link for x in e.get("exits", []) if x.get("vless_ok") is False)
+            lg = [e["gate"] for e, _ in link]
+            alive_where = []
+            for nm in dict.fromkeys(x["name"] for e, _ in link for x in e.get("exits", [])):
+                where = seen_by(nm, bad_gate_ids)
+                if where:
+                    alive_where.append(f"{nm} виден с {_join(where)}")
+                elif (mgmt.get(nm) or {}).get("mgmt_ok"):
+                    alive_where.append(f"{nm} — хаб им управляет")
+            what = "exit1" if r.chain else "выход" + ("ы" if len(unseen.split(", ")) > 1 else "")
+            parts.append(f"{_join(lg)} не {'видит' if len(lg) == 1 else 'видят'} {what} {unseen or '—'} "
+                         f"по портам трафика, хотя {'они живы' if len(unseen.split(', ')) > 1 else 'он жив'}"
+                         + (f": {'; '.join(alive_where)}" if alive_where else "")
+                         + ". Похоже на блокировку между сетями — сами серверы ни при чём.")
+        dead = [x["name"] for e, c in bad if c == "exit" for x in e.get("exits", [])]
+        if dead:
+            parts.append(f"{'exit1' if r.chain else 'Выходы'} {_join(dead)} не отвечают ни с одного гейта.")
+        for e, c in bad:
+            if c == "relay":
+                parts.append(f"{e['gate']}: релей-демон не работает ({e.get('daemon') or '?'}).")
+            elif c == "gate":
+                parts.append(f"{e['gate']} недоступен с хаба.")
+        if ok:
+            parts.append("Подписки переключатся на рабочий вход сами, одиночные конфиги с неработающим входом — нет.")
+        parts += [n[0].upper() + n[1:] + "." for n in notes]
+
+        actions: list[dict] = []
+        hint = ""
+        if link:
+            lgids = [e["gate_id"] for e, _ in link]
+            mine = {x.id for x in (r.transits if r.chain else r.pool.members)}
+            ex2 = r.exit2.id if r.chain and r.exit2 else None
+            cands = [c for c in m.get("exits", [])
+                     if c["id"] not in mine and c["id"] != ex2 and c.get("alive")
+                     and all(cell(gid, c["id"]) for gid in lgids)]
+            cands.sort(key=lambda c: ({"free": 0, "exit1": 1, "exit": 2}[c["kind"]], c["name"]))
+            for c in cands[:2]:
+                if r.chain:
+                    actions.append({"label": f"Добавить exit1 {c['name']}", "post": f"/admin/routes/{r.id}/transits",
+                                    "fields": {"node_id": c["id"]}})
+                else:
+                    actions.append({"label": f"Перенести {c['name']} в пул «{r.pool.name}»"
+                                             + (f" (сейчас в «{c['pool']}»)" if c.get("pool") else ""),
+                                    "href": f"/admin/scenarios?node={c['id']}&pool={r.pool_id}"})
+            if not cands:
+                hint = "Ни один известный выход не виден с этих гейтов — нужен другой сервер или другой гейт."
+        if r.chain and ok:
+            e = ok[0]
+            tid = next((t.id for t in r.active_transits if t.name in (e.get("active") or [])), None)
+            if tid is not None and not r.chain_pinned:
+                actions.insert(0, {"label": f"Закрепить цепочку за {e['gate']}", "post": f"/admin/routes/{r.id}/chain",
+                                   "fields": {"pinned": "1", "pin_gate_id": e["gate_id"], "pin_transit_id": tid}})
+        for nm in dict.fromkeys(dead):
+            node = db.query(Node).filter_by(name=nm).first()
+            if node is not None:
+                actions.append({"label": f"Проверить SSH {nm}", "post": f"/admin/nodes/{node.id}/test"})
+        if "relay" in causes:
+            actions.append({"label": "Пересобрать релей", "post": f"/admin/routes/{r.id}/provision_relay"})
+        actions.append({"label": "Открыть маршрут", "href": f"/admin/park?open={r.id}"})
+
+        if sev == "bad":
+            imp = impact_ops.routes_impact(db, {r.id}, working)
+            impact = {"devices": imp["devices"], "users": imp["users"], "lost": imp["lost"],
+                      "subs": imp["subs"], "stranded": len(imp["stranded"])}
+        else:
+            links = sum(1 for d in r_devices(db, r) if impact_ops._kind(d) == "link")
+            impact = {"links": links}
+        out.append({
+            "key": key, "sev": sev, "kind": kind,
+            "kind_label": (f"работает на {len(ok)} {_gates_word(len(ok))} из {len(es)}" if ok else KIND_LABEL[kind]),
+            "cause_label": KIND_LABEL[kind], "title": r.name, "chain": r.chain, "route_id": r.id,
+            "text": " ".join(parts), "impact": impact, "actions": actions, "hint": hint,
+        })
+
+    # servers nobody reaches (exits of routes and exit1s; spare servers don't alarm)
+    for c in m.get("exits", []):
+        if c["kind"] == "free" or c.get("alive"):
+            continue
+        n = mgmt.get(c["name"]) or {}
+        users = [r.name for r in routes if r.enabled and r.pool and (
+            any(x.id == c["id"] for x in (r.active_transits if r.chain else r.pool.members)))]
+        fine = [u for u in users if any(rr.name == u and rr.id in working for rr in routes)]
+        out.append({
+            "key": f"node:{c['id']}", "sev": "warn", "kind": "server", "title": c["name"], "chain": False,
+            "node_id": c["id"],
+            "text": "Не виден ни с одного гейта" + (f", управление: {n.get('via')}" if n.get("via") else "")
+                    + ". Скорее всего, сервер перегружен или лёг у провайдера."
+                    + (f" Клиенты не страдают: {_join(fine)} работа{'ет' if len(fine) == 1 else 'ют'} через другие выходы."
+                       if fine and len(fine) == len(users) else ""),
+            "actions": [{"label": "Проверить SSH", "post": f"/admin/nodes/{c['id']}/test"},
+                        {"label": "Открыть в парке", "href": "/admin/park?tab=servers"}],
+        })
+    for n in snap.get("nodes", []):
+        if n.get("role") == "exit" and n.get("mgmt_ok") is None and n.get("pool"):
+            node = db.query(Node).filter_by(name=n["name"]).first()
+            out.append({"key": f"node:{node.id if node else n['name']}", "sev": "warn", "kind": "nogate",
+                        "title": n["name"], "chain": False, "node_id": node.id if node else None,
+                        "text": f"В пуле «{n['pool']}», но перед пулом нет гейта — панель управляет выходами "
+                                f"только через гейт. Подключите пул к маршруту с пулом гейтов.",
+                        "actions": [{"label": "Открыть в парке", "href": "/admin/park?tab=servers"}]})
+
+    before = {d["key"]: d.get("since") for d in (prev or {}).get("diagnoses", []) or []}
+    now = snap.get("at") or _now_iso()
+    for d in out:
+        d.setdefault("kind_label", KIND_LABEL.get(d["kind"], d["kind"]))
+        d.setdefault("cause_label", KIND_LABEL.get(d["kind"], d["kind"]))
+        d.setdefault("hint", "")
+        d.setdefault("impact", None)
+        d.setdefault("route_id", None)
+        d.setdefault("node_id", None)
+        d["since"] = before.get(d["key"]) or now
+    out.sort(key=lambda d: ({"bad": 0, "warn": 1, "info": 2}[d["sev"]], d["title"]))
+    return out
+
+
+def r_devices(db: Session, r: Route) -> list:
+    from .models import Device
+
+    return db.query(Device).filter(Device.route_id == r.id).all()
+
+
+def route_states(snap: dict | None) -> dict[int, str]:
+    """{route id: ok | warn | bad} from the last check — what clients are told.
+    A route without a fresh verdict (not checked, state not read) is left out."""
+    if not snap:
+        return {}
+    out: dict[int, str] = {}
+    by: dict[int, list[dict]] = {}
+    for e in snap.get("routes", []):
+        if e.get("route_id") is not None:
+            by.setdefault(e["route_id"], []).append(e)
+    for rid, es in by.items():
+        ok = sum(1 for e in es if e.get("gate_up") and e.get("active"))
+        unk = sum(1 for e in es if e.get("unknown") and e.get("reach", True))
+        if ok == len(es):
+            out[rid] = "ok"
+        elif ok:
+            out[rid] = "warn"
+        elif not unk:
+            out[rid] = "bad"
+    return out
+
+
+def client_states(db: Session, max_age_h: int = 3) -> dict[int, str]:
+    """route_states of a FRESH check only — clients are better told nothing than
+    something hours old. `acked` routes («чиним») get the state 'bad_ack'/'warn_ack'."""
+    snap = get_state(db)
+    try:
+        at = datetime.fromisoformat((snap or {}).get("at", ""))
+    except ValueError:
+        return {}
+    if (datetime.now(timezone.utc) - at).total_seconds() > max_age_h * 3600:
+        return {}
+    st = route_states(snap)
+    for rid in acks(db):
+        if st.get(rid) in ("bad", "warn"):
+            st[rid] += "_ack"
+    return st
+
+
+def alive_ids(snap: dict | None) -> set[int] | None:
+    """Servers the last check saw working (seen from a gate or managed) — None when
+    there is no matrix yet (callers then trust the sync state)."""
+    m = (snap or {}).get("matrix") or {}
+    if not m.get("exits"):
+        return None
+    return {c["id"] for c in m["exits"] if c.get("alive")}
+
+
+# --- admin marks: «we're on it» (told to clients) and «don't remind» (alerts) ---
+ACK_KEY = "monitor_ack"     # {route id: iso} — the outage is known, clients see «чиним»
+MUTE_KEY = "monitor_mute"   # {card key: iso until} — no Telegram alerts about it till then
+
+
+def _get_json(db: Session, key: str) -> dict:
+    s = db.get(Setting, key)
+    try:
+        v = json.loads(s.value) if s and s.value else {}
+        return v if isinstance(v, dict) else {}
+    except ValueError:
+        return {}
+
+
+def _put_json(db: Session, key: str, value: dict) -> None:
+    s = db.get(Setting, key)
+    if s is None:
+        db.add(Setting(key=key, value=json.dumps(value)))
+    else:
+        s.value = json.dumps(value)
+    db.commit()
+
+
+def acks(db: Session) -> set[int]:
+    return {int(k) for k in _get_json(db, ACK_KEY) if str(k).isdigit()}
+
+
+def set_ack(db: Session, route_id: int, on: bool) -> None:
+    v = _get_json(db, ACK_KEY)
+    if on:
+        v[str(route_id)] = _now_iso()
+    else:
+        v.pop(str(route_id), None)
+    _put_json(db, ACK_KEY, v)
+
+
+def _clear_acks(db: Session, snap: dict) -> None:
+    """An outage mark goes away by itself once the route works again (or is gone)."""
+    v = _get_json(db, ACK_KEY)
+    if not v:
+        return
+    st = route_states(snap)
+    keep = {k: t for k, t in v.items() if str(k).isdigit() and st.get(int(k)) in ("warn", "bad")}
+    if keep != v:
+        s = db.get(Setting, ACK_KEY)
+        s.value = json.dumps(keep)  # committed with the snapshot
+
+
+def mutes(db: Session) -> dict[str, str]:
+    now = _now_iso()
+    return {k: t for k, t in _get_json(db, MUTE_KEY).items() if t > now}
+
+
+def set_mute(db: Session, key: str, days: int) -> None:
+    from datetime import timedelta
+
+    v = mutes(db)
+    if days > 0:
+        v[key] = (datetime.now(timezone.utc) + timedelta(days=days)).isoformat(timespec="seconds")
+    else:
+        v.pop(key, None)
+    _put_json(db, MUTE_KEY, v)
+
+
+def alert_signature(snap: dict, muted: dict[str, str]) -> list[str]:
+    """What the Telegram alert compares between checks: the cards not muted (their
+    key and severity) — a new card, a worse one, or one gone sends a message.
+    Snapshots without cards (diagnosis failed) fall back to the raw problems."""
+    diags = snap.get("diagnoses")
+    if not diags and snap.get("problems") and "diagnose_error" in snap:
+        return sorted(snap["problems"])
+    return sorted(f"{d['key']}:{d['sev']}" for d in diags or []
+                  if d["sev"] != "info" and d["key"] not in muted)
 
 
 def _record_transitions(db: Session, states: dict[int, bool], kind: str) -> None:
@@ -468,9 +975,10 @@ def _mgmt_mark(n: dict) -> str:
     return "⛔"
 
 
-def summarize(snap: dict | None) -> str:
+def summarize(snap: dict | None, muted: dict[str, str] | None = None) -> str:
     """Compact text block for Telegram / logs — two clearly separated sections:
-    (б) client path (gate→exits) and (а) management reachability (Hub→nodes)."""
+    (б) client path (gate→exits) and (а) management reachability (Hub→nodes), then
+    what's broken and why (the cards; muted ones marked 🔕)."""
     if not snap:
         return "Мониторинг ещё не запускался."
     from .config import settings
@@ -508,7 +1016,13 @@ def summarize(snap: dict | None) -> str:
         lines.append("— нод нет")
 
     probs = snap.get("problems") or []
-    if probs:
+    diags = [d for d in snap.get("diagnoses") or [] if d["sev"] != "info"]
+    if diags:
+        lines.append("\n⚠️ Что сломано и почему:")
+        for d in diags:
+            mark = "🔕" if d["key"] in (muted or {}) else ("⛔" if d["sev"] == "bad" else "⚠️")
+            lines.append(f"{mark} {d['title']} — {d.get('kind_label', '')}: {d['text']}")
+    elif probs:
         lines.append("\n⚠️ Проблемы:\n" + "\n".join("• " + p for p in probs))
     else:
         lines.append("\nПроблем нет.")
