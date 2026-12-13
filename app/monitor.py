@@ -24,11 +24,15 @@ Checks run hourly (bot scheduler), on demand (page button / Telegram /check).
 from __future__ import annotations
 
 import json
+import logging
 import re
+import threading
 from contextlib import ExitStack
 from datetime import datetime, timezone
 
 from sqlalchemy.orm import Session
+
+from .db import SessionLocal
 
 from .models import (
     ExitPool,
@@ -154,6 +158,45 @@ def _why(e: Exception) -> str:
     if isinstance(e, (TimeoutError, socket.timeout)) or "timed out" in str(e).lower():
         return "таймаут"
     return (str(e) or type(e).__name__)[:100]
+
+
+# A full check is minutes of SSH (one direct session per gate, each exit probed from
+# its gate). Running it inside the request blocks the page until it finishes — and
+# behind a 100 s reverse-proxy it would 524. So the page button fires it in the
+# background and returns at once; the page polls `check_running()` and reloads when
+# it clears.
+_check_lock = threading.Lock()
+_check_running = False
+
+
+def check_running() -> bool:
+    return _check_running
+
+
+def run_checks_async() -> bool:
+    """Start run_checks() in a background daemon thread (its own DB session). Returns
+    False if a check is already in progress, so the handler can say «уже идёт»
+    instead of launching a duplicate."""
+    global _check_running
+    with _check_lock:
+        if _check_running:
+            return False
+        _check_running = True
+
+    def _bg() -> None:
+        global _check_running
+        db = SessionLocal()
+        try:
+            run_checks(db)
+        except Exception:
+            logging.getLogger("vpnpanel.monitor").exception("monitor check (background) failed")
+        finally:
+            db.close()
+            with _check_lock:
+                _check_running = False
+
+    threading.Thread(target=_bg, name="monitor-check", daemon=True).start()
+    return True
 
 
 def run_checks(db: Session) -> dict:
