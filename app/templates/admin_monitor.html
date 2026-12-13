@@ -6,7 +6,7 @@
     <h1>Мониторинг</h1>
     <div class="sub">Клиентский путь — доступность выходов <b>с их гейтов</b> (важно клиентам) и управляемость нод <b>с Hub</b> (до гейтов напрямую, до выходов через гейт). Проверка раз в час + по кнопке.</div>
   </div>
-  <form method="post" action="/admin/monitor/check"><button class="btn btn-primary">Проверить сейчас</button></form>
+  <form method="post" action="/admin/monitor/check"><button class="btn btn-primary"{% if checking %} disabled{% endif %}>{{ 'Проверка идёт…' if checking else 'Проверить сейчас' }}</button></form>
 </div>
 
 {% if not snap %}
@@ -229,4 +229,18 @@
   }); });
 })();
 </script>
+{% if checking %}
+<script>
+// A manual check is running (in the background on the server). Poll until it
+// finishes, then reload once to show the fresh snapshot — the page never blocks.
+(function(){
+  var t = setInterval(function(){
+    fetch('/admin/monitor/status', {headers: {'Accept': 'application/json'}, credentials: 'same-origin'})
+      .then(function(r){ return r.ok ? r.json() : null; })
+      .then(function(j){ if (j && !j.running) { clearInterval(t); location.reload(); } })
+      .catch(function(){});
+  }, 2500);
+})();
+</script>
+{% endif %}
 {% endblock %}

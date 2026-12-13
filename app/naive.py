@@ -207,6 +207,13 @@ def render_caddyfile(domains: list[str], users: list[tuple[str, str]]) -> str:
 
 # --- server side --------------------------------------------------------
 _DOCKERFILE = """FROM {builder} AS build
+# Pull Go modules through a mirror that doesn't rate-limit. xcaddy fetches the whole
+# naive/caddy dependency tree in one burst, and the default proxy (proxy.golang.org)
+# answers some of those requests with 403 under load — which Go does NOT fall back
+# from (it only advances to the next proxy on 404/410), so the build hard-fails.
+# goproxy.cn mirrors all public modules and is reliable worldwide; the rest are
+# fallbacks, ,direct last fetches from the origin VCS.
+ENV GOPROXY=https://goproxy.cn,https://proxy.golang.org,direct
 RUN xcaddy build --with github.com/caddyserver/forwardproxy=github.com/klzgrad/forwardproxy@{ref}
 FROM {runtime}
 COPY --from=build /usr/bin/caddy /usr/bin/caddy

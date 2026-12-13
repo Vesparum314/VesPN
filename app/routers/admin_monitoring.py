@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import timedelta, timezone
 
 from fastapi import APIRouter, Depends, Form, Request
-from fastapi.responses import HTMLResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from sqlalchemy.orm import Session
 from starlette.status import HTTP_303_SEE_OTHER
 
@@ -29,7 +29,7 @@ def admin_monitor(request: Request, db: Session = Depends(get_db)):
     history = [(n, monitor.node_history(db, n.id, limit=12)) for n in nodes_all]
     return render(request, "admin_monitor.html", user=admin,
                   snap=monitor.get_state(db), tg=appconfig.tg_config(db), history=history,
-                  acks=monitor.acks(db), mutes=monitor.mutes(db))
+                  acks=monitor.acks(db), mutes=monitor.mutes(db), checking=monitor.check_running())
 
 
 @router.post("/admin/monitor/ack")
@@ -249,13 +249,23 @@ def admin_delete_dns(request: Request, pid: int, db: Session = Depends(get_db)):
 def admin_monitor_check(request: Request, db: Session = Depends(get_db)):
     if not require_staff(request, db):
         return RedirectResponse("/", status_code=HTTP_303_SEE_OTHER)
-    try:
-        monitor.run_checks(db)
-        flash(request, "Проверка выполнена", "success")
-    except Exception as e:
-        log.exception("monitor check failed")
-        flash(request, f"Проверка не удалась: {e}", "error")
+    # Fire the check in the background and return at once — the check is minutes of
+    # SSH, so running it here would hang the page (and 524 behind the proxy). The page
+    # shows «идёт проверка» and reloads itself when it finishes (polls /monitor/status).
+    if monitor.run_checks_async():
+        flash(request, "Проверка запущена — результат появится через несколько секунд", "success")
+    else:
+        flash(request, "Проверка уже идёт", "info")
     return RedirectResponse("/admin/monitor", status_code=HTTP_303_SEE_OTHER)
+
+
+@router.get("/admin/monitor/status")
+def admin_monitor_status(request: Request, db: Session = Depends(get_db)):
+    """Lightweight poll: is a manual check still running? The page reloads once it
+    clears, so the fresh snapshot shows without the request ever blocking."""
+    if not require_staff(request, db):
+        return JSONResponse({"running": False}, status_code=403)
+    return JSONResponse({"running": monitor.check_running()})
 
 
 @router.post("/admin/monitor/settings")
